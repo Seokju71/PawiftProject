@@ -1,0 +1,10 @@
+[package]
+name = "pawift"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pawift"
+path = "src/main.rs"
+
+[dependencies]

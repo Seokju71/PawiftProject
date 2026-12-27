@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>contactEmailRot13</key>
+	<string></string>
+	<key>contactName</key>
+	<string>Pawift</string>
+	<key>description</key>
+	<string>Syntax highlighting, comments, and Run command for the Pawift (.sw) programming language.</string>
+	<key>name</key>
+	<string>Pawift</string>
+	<key>uuid</key>
+	<string>7B4E2D1A-8F3C-4E91-A2B5-9C6D1E4F8A01</string>
+</dict>
+</plist>

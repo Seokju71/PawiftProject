@@ -1,0 +1,275 @@
+unit s2p_rt;
+{$mode objfpc}{$H+}
+{$ASMMODE INTEL}
+{$POINTERMATH ON}
+
+interface
+
+var
+  rt_depth: LongInt = 0;
+  rt_alloc_count: Int64 = 0;
+
+type
+  Pi8 = ^ShortInt;
+  Pi16 = ^SmallInt;
+  Pi32 = ^LongInt;
+  Pi64 = ^Int64;
+  Pu8 = ^Byte;
+  Pu16 = ^Word;
+  Pu32 = ^LongWord;
+  Pu64 = ^QWord;
+  Pf32 = ^Single;
+  Pf64 = ^Double;
+  Pbool = ^Boolean;
+  PString = ^AnsiString;
+
+  TSpan_i8 = record Ptr: Pi8; Len: LongInt; end;
+  TSpan_i16 = record Ptr: Pi16; Len: LongInt; end;
+  TSpan_i32 = record Ptr: Pi32; Len: LongInt; end;
+  TSpan_i64 = record Ptr: Pi64; Len: LongInt; end;
+  TSpan_u8 = record Ptr: Pu8; Len: LongInt; end;
+  TSpan_u16 = record Ptr: Pu16; Len: LongInt; end;
+  TSpan_u32 = record Ptr: Pu32; Len: LongInt; end;
+  TSpan_u64 = record Ptr: Pu64; Len: LongInt; end;
+  TSpan_f32 = record Ptr: Pf32; Len: LongInt; end;
+  TSpan_f64 = record Ptr: Pf64; Len: LongInt; end;
+  TSpan_bool = record Ptr: Pbool; Len: LongInt; end;
+
+  TDynArr_i8 = array of ShortInt;
+  TDynArr_i16 = array of SmallInt;
+  TDynArr_i32 = array of LongInt;
+  TDynArr_i64 = array of Int64;
+  TDynArr_u8 = array of Byte;
+  TDynArr_u16 = array of Word;
+  TDynArr_u32 = array of LongWord;
+  TDynArr_u64 = array of QWord;
+  TDynArr_f32 = array of Single;
+  TDynArr_f64 = array of Double;
+  TDynArr_bool = array of Boolean;
+  TDynArr_String = array of AnsiString;
+
+  TS2pArena = record
+      Base: PByte;
+      Cap: PtrInt;
+      Offset: PtrInt;
+{$ifdef S2P_RT_GUARD}
+      Owner: PtrUInt;
+{$endif}
+    end;
+
+procedure rt_enter; inline;
+procedure rt_leave; inline;
+procedure rt_trap;
+procedure rt_enable_ftz_daz;
+function rt_thread_id: PtrUInt; inline;
+function rt_arena_init(Base: Pointer; Cap: PtrInt): TS2pArena; inline;
+function rt_arena_alloc(var a: TS2pArena; Bytes: PtrInt; Align: PtrInt): Pointer; inline;
+procedure rt_arena_reset(var a: TS2pArena); inline;
+procedure rt_arena_claim(var a: TS2pArena); inline;
+procedure rt_guard_nonzero_i8(v: ShortInt);
+procedure rt_guard_nonzero_i16(v: SmallInt);
+procedure rt_guard_nonzero_i32(v: LongInt);
+procedure rt_guard_nonzero_i64(v: Int64);
+procedure rt_guard_nonzero_u8(v: Byte);
+procedure rt_guard_nonzero_u16(v: Word);
+procedure rt_guard_nonzero_u32(v: LongWord);
+procedure rt_guard_nonzero_u64(v: QWord);
+procedure rt_guard_shift_i8(v: ShortInt; w: LongInt);
+procedure rt_guard_shift_i16(v: SmallInt; w: LongInt);
+procedure rt_guard_shift_i32(v: LongInt; w: LongInt);
+procedure rt_guard_shift_i64(v: Int64; w: LongInt);
+procedure rt_guard_shift_u8(v: Byte; w: LongInt);
+procedure rt_guard_shift_u16(v: Word; w: LongInt);
+procedure rt_guard_shift_u32(v: LongWord; w: LongInt);
+procedure rt_guard_shift_u64(v: QWord; w: LongInt);
+procedure rt_guard_f2i_i8(x: Double);
+procedure rt_guard_f2i_i16(x: Double);
+procedure rt_guard_f2i_i32(x: Double);
+procedure rt_guard_f2i_i64(x: Double);
+procedure rt_guard_f2i_u8(x: Double);
+procedure rt_guard_f2i_u16(x: Double);
+procedure rt_guard_f2i_u32(x: Double);
+procedure rt_guard_f2i_u64(x: Double);
+
+implementation
+
+procedure rt_enter; inline;
+begin
+  Inc(rt_depth);
+end;
+
+procedure rt_leave; inline;
+begin
+  if rt_depth > 0 then Dec(rt_depth);
+end;
+
+procedure rt_trap;
+begin
+  Halt(1);
+end;
+
+threadvar
+  rt_tls_anchor: Byte;
+
+function rt_thread_id: PtrUInt; inline;
+begin
+  Result := PtrUInt(@rt_tls_anchor);
+end;
+
+procedure rt_arena_check_owner(var a: TS2pArena); inline;
+begin
+{$ifdef S2P_RT_GUARD}
+  if (a.Owner <> 0) and (a.Owner <> rt_thread_id()) then rt_trap;
+{$else}
+  System.Move(a, a, 0);
+{$endif}
+end;
+
+procedure rt_arena_claim(var a: TS2pArena); inline;
+begin
+{$ifdef S2P_RT_GUARD}
+  a.Owner := rt_thread_id();
+{$else}
+  System.Move(a, a, 0);
+{$endif}
+end;
+
+procedure rt_enable_ftz_daz;
+{$ifdef CPUX86_64}
+var
+  mxcsr: LongWord;
+begin
+  mxcsr := 0;
+  asm
+    stmxcsr mxcsr
+    or dword ptr [mxcsr], $8040
+    ldmxcsr mxcsr
+  end;
+end;
+{$else}
+begin
+  // Non-x86_64 fallback (e.g., ARM64 FPCR FZ can be added here)
+end;
+{$endif}
+
+function rt_arena_init(Base: Pointer; Cap: PtrInt): TS2pArena; inline;
+begin
+  Result.Base := PByte(Base);
+  Result.Cap := Cap;
+  Result.Offset := 0;
+{$ifdef S2P_RT_GUARD}
+  Result.Owner := rt_thread_id();
+{$endif}
+end;
+
+function rt_arena_alloc(var a: TS2pArena; Bytes: PtrInt; Align: PtrInt): Pointer; inline;
+var
+  CurrAddr: PtrUInt;
+  AlignedAddr: PtrUInt;
+  NewOffset: PtrInt;
+begin
+  rt_arena_check_owner(a);
+  CurrAddr := PtrUInt(a.Base + a.Offset);
+  AlignedAddr := (CurrAddr + PtrUInt(Align - 1)) and not PtrUInt(Align - 1);
+  NewOffset := PtrInt(AlignedAddr - PtrUInt(a.Base)) + Bytes;
+  if (Bytes < 0) or (NewOffset > a.Cap) then rt_trap;
+  Result := Pointer(AlignedAddr);
+  a.Offset := NewOffset;
+end;
+
+procedure rt_arena_reset(var a: TS2pArena); inline;
+begin
+  rt_arena_check_owner(a);
+  a.Offset := 0;
+end;
+
+procedure rt_guard_nonzero_i8(v: ShortInt);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_i16(v: SmallInt);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_i32(v: LongInt);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_i64(v: Int64);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_u8(v: Byte);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_u16(v: Word);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_u32(v: LongWord);
+begin if v = 0 then rt_trap; end;
+procedure rt_guard_nonzero_u64(v: QWord);
+begin if v = 0 then rt_trap; end;
+
+procedure rt_guard_shift_i8(v: ShortInt; w: LongInt);
+begin if (v < 0) or (v >= w) then rt_trap; end;
+procedure rt_guard_shift_i16(v: SmallInt; w: LongInt);
+begin if (v < 0) or (v >= w) then rt_trap; end;
+procedure rt_guard_shift_i32(v: LongInt; w: LongInt);
+begin if (v < 0) or (v >= w) then rt_trap; end;
+procedure rt_guard_shift_i64(v: Int64; w: LongInt);
+begin if (v < 0) or (v >= w) then rt_trap; end;
+procedure rt_guard_shift_u8(v: Byte; w: LongInt);
+begin if v >= w then rt_trap; end;
+procedure rt_guard_shift_u16(v: Word; w: LongInt);
+begin if v >= w then rt_trap; end;
+procedure rt_guard_shift_u32(v: LongWord; w: LongInt);
+begin if v >= w then rt_trap; end;
+procedure rt_guard_shift_u64(v: QWord; w: LongInt);
+begin if not (v < QWord(w)) then rt_trap; end;
+
+procedure rt_guard_f2i_i8(x: Double);
+begin if (x <> x) or (x <= -129.0) or (x >= 128.0) then rt_trap; end;
+procedure rt_guard_f2i_i16(x: Double);
+begin if (x <> x) or (x <= -32769.0) or (x >= 32768.0) then rt_trap; end;
+procedure rt_guard_f2i_i32(x: Double);
+begin if (x <> x) or (x <= -2147483649.0) or (x >= 2147483648.0) then rt_trap; end;
+procedure rt_guard_f2i_i64(x: Double);
+begin if (x <> x) or (x < -9223372036854775808.0) or (x >= 9223372036854775808.0) then rt_trap; end;
+procedure rt_guard_f2i_u8(x: Double);
+begin if (x <> x) or (x <= -1.0) or (x >= 256.0) then rt_trap; end;
+procedure rt_guard_f2i_u16(x: Double);
+begin if (x <> x) or (x <= -1.0) or (x >= 65536.0) then rt_trap; end;
+procedure rt_guard_f2i_u32(x: Double);
+begin if (x <> x) or (x <= -1.0) or (x >= 4294967296.0) then rt_trap; end;
+procedure rt_guard_f2i_u64(x: Double);
+begin if (x <> x) or (x <= -1.0) or (x >= 18446744073709551616.0) then rt_trap; end;
+
+{$ifdef S2P_RT_GUARD}
+var
+  rt_old_mm: TMemoryManager;
+  rt_mm: TMemoryManager;
+
+function rt_getmem(Size: PtrUInt): Pointer;
+begin
+  if rt_depth > 0 then Inc(rt_alloc_count);
+  Result := rt_old_mm.GetMem(Size);
+end;
+
+function rt_freemem(P: Pointer): PtrUInt;
+begin
+  Result := rt_old_mm.FreeMem(P);
+end;
+
+function rt_allocmem(Size: PtrUInt): Pointer;
+begin
+  if rt_depth > 0 then Inc(rt_alloc_count);
+  Result := rt_old_mm.AllocMem(Size);
+end;
+
+function rt_reallocmem(var P: Pointer; Size: PtrUInt): Pointer;
+begin
+  if rt_depth > 0 then Inc(rt_alloc_count);
+  Result := rt_old_mm.ReAllocMem(P, Size);
+end;
+
+initialization
+  GetMemoryManager(rt_old_mm);
+  rt_mm := rt_old_mm;
+  rt_mm.GetMem := @rt_getmem;
+  rt_mm.FreeMem := @rt_freemem;
+  rt_mm.AllocMem := @rt_allocmem;
+  rt_mm.ReAllocMem := @rt_reallocmem;
+  SetMemoryManager(rt_mm);
+{$endif}
+
+end.

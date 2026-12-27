@@ -1,0 +1,57 @@
+{
+  "Pawift Main": {
+    "prefix": "main",
+    "body": [
+      "module ${1:main};",
+      "",
+      "func main() -> i32 {",
+      "  $0",
+      "  return 0;",
+      "}"
+    ],
+    "description": "Create a Pawift entry module with main()"
+  },
+  "Realtime Function": {
+    "prefix": "rtfunc",
+    "body": [
+      "@realtime",
+      "func ${1:process}(${2:buf: inout Span<f32>}) -> ${3:f32} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Create a @realtime function"
+  },
+  "Struct Definition": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "  ${2:field}: ${3:f32};",
+      "",
+      "  @realtime",
+      "  mutating func ${4:step}(${5:x: f32}) -> ${6:f32} {",
+      "    $0",
+      "  }",
+      "}"
+    ],
+    "description": "Create a struct with a @realtime mutating method"
+  },
+  "Match Result": {
+    "prefix": "matchres",
+    "body": [
+      "match ${1:res} {",
+      "  ok(let ${2:v})  => { $3 }",
+      "  err(let ${4:e}) => { $0 }",
+      "}"
+    ],
+    "description": "Exhaustive match on Result<T, E>"
+  },
+  "Inline Pascal Block": {
+    "prefix": "pas",
+    "body": [
+      "@pas {",
+      "  $0",
+      "}"
+    ],
+    "description": "Inline Pascal escape hatch (@pas { ... })"
+  }
+}

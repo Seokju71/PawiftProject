@@ -1,0 +1,219 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Pawift",
+  "scopeName": "source.pawift",
+  "fileTypes": ["sw"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#pas-block" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.pawift",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.pawift",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "pas-block": {
+      "name": "meta.embedded.block.pascal.pawift",
+      "begin": "(@pas)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "storage.modifier.attribute.pawift" },
+        "2": { "name": "punctuation.section.block.begin.pawift" }
+      },
+      "end": "(\\})",
+      "endCaptures": {
+        "1": { "name": "punctuation.section.block.end.pawift" }
+      },
+      "patterns": [
+        {
+          "name": "string.quoted.single.pascal",
+          "match": "'([^']|'')*'"
+        },
+        {
+          "name": "comment.line.double-slash.pascal",
+          "match": "//.*$"
+        },
+        {
+          "name": "keyword.control.pascal",
+          "match": "\\b(?i:begin|end|if|then|else|for|to|downto|do|while|var|const|type|procedure|function|asm|exit|result|div|mod|shl|shr|and|or|xor|not|nil|true|false)\\b"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "storage.modifier.attribute.pawift",
+          "match": "@(realtime|cold|pub|inline|align|extern|export|pas|pas_uses)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.pawift",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.pawift",
+              "match": "\\\\([nrt\"\\\\0])"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.raw.pawift",
+          "begin": "#+\"",
+          "end": "\"#+"
+        },
+        {
+          "name": "string.quoted.byte.pawift",
+          "begin": "b\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.pawift",
+              "match": "\\\\([nrt\"\\\\0])"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.pawift",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "meta.embedded.line.pawift",
+              "begin": "\\\\\\(",
+              "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.pawift" } },
+              "end": "\\)",
+              "endCaptures": { "0": { "name": "punctuation.section.embedded.end.pawift" } },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            },
+            {
+              "name": "constant.character.escape.pawift",
+              "match": "\\\\([nrt\"\\\\0])"
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.pawift",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.pawift",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.pawift",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.pawift",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?(f32|f64)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.pawift",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.pawift",
+          "match": "\\b(if|else|while|for|in|match|return|break|continue|defer)\\b"
+        },
+        {
+          "name": "keyword.other.declaration.pawift",
+          "match": "\\b(module|import|typealias|const|var|let|func|fn|struct|enum|interface|extension)\\b"
+        },
+        {
+          "name": "storage.modifier.pawift",
+          "match": "\\b(inout|mutating|dyn|unsafe|as)\\b"
+        },
+        {
+          "name": "constant.language.boolean.pawift",
+          "match": "\\b(true|false|none)\\b"
+        },
+        {
+          "name": "variable.language.self.pawift",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.pawift",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|void|String)\\b"
+        },
+        {
+          "name": "support.type.builtin.pawift",
+          "match": "\\b(Span|Result|Ptr|MutPtr|Arena|Numeric|Float|Int)\\b"
+        },
+        {
+          "name": "entity.name.type.pawift",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.pawift",
+          "match": "\\b(some|ok|err|min|max|clamp|fma|bitcast|copy|null_ptr|span_from_raw|enable_ftz_daz|print|println)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(func)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.other.declaration.pawift" },
+            "2": { "name": "entity.name.function.pawift" }
+          }
+        },
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=(<[^>]*>)?\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.pawift" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.pawift",
+          "match": "(\\.\\.<|\\.\\.\\.|=>|->|\\?\\?|==|!=|<=|>=|&&|\\|\\||<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>?=])"
+        }
+      ]
+    }
+  }
+}

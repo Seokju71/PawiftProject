@@ -1,0 +1,5936 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::*;
+use crate::diag::Diag;
+use crate::span::{Interner, Span, Sym};
+use crate::ty::{
+    mangle_pascal_ident, EnumDef, InterfaceDef, InterfaceMethodSig, MethodSig, StructDef, Type,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EffectSet(pub u32);
+
+impl EffectSet {
+    pub const NONE: EffectSet = EffectSet(0);
+    pub const ALLOC: EffectSet = EffectSet(1 << 0);
+    pub const STRING_OP: EffectSet = EffectSet(1 << 1);
+    pub const EXCEPTION: EffectSet = EffectSet(1 << 2);
+    pub const IO: EffectSet = EffectSet(1 << 3);
+    pub const VIRTUAL_CALL: EffectSet = EffectSet(1 << 4);
+
+    pub fn union(self, other: EffectSet) -> EffectSet {
+        EffectSet(self.0 | other.0)
+    }
+
+    pub fn has_rt_forbidden(self) -> bool {
+        (self.0 & (Self::ALLOC.0 | Self::STRING_OP.0 | Self::EXCEPTION.0 | Self::IO.0)) != 0
+    }
+}
+
+pub type FuncId = usize;
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportedUnit {
+    pub name: String,
+    pub pub_structs: HashMap<Sym, StructDef>,
+    pub pub_enums: HashMap<Sym, EnumDef>,
+    pub pub_interfaces: HashMap<Sym, InterfaceDef>,
+    pub pub_funcs: HashMap<Sym, ImportedFunc>,
+    pub pub_globals: HashMap<Sym, Type>,
+    pub pub_method_effects: HashMap<(Sym, Sym), EffectSet>,
+    pub pub_method_rt: HashSet<(Sym, Sym)>,
+    pub priv_names: HashSet<Sym>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportedFunc {
+    pub name: Sym,
+    pub mangled_name: String,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+    pub is_realtime: bool,
+    pub effects: EffectSet,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnitContext {
+    pub unit_name: String,
+    pub is_root: bool,
+    pub imports: HashMap<String, ImportedUnit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FnKey {
+    Free(FuncId),
+    Mono(FuncId, Vec<Type>),
+    Method(Sym, Sym),
+    MonoMethod { base: Sym, method: Sym, args: Vec<u32> },
+    ExtMethod(Type, Sym),
+    FnLit(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct HoistedFnLit {
+    pub id: usize,
+    pub name: String,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+    pub body: Block,
+    pub is_realtime: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternInfo {
+    pub sym_name: String,
+    pub lib: Option<String>,
+    pub cc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportInfo {
+    pub export_name: String,
+    pub cc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtMethodSig {
+    pub target: Type,
+    pub name: Sym,
+    pub mangled_name: String,
+    pub is_mutating: bool,
+    pub is_realtime: bool,
+    pub is_inline: bool,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructMonoDef {
+    pub pascal_name: String,
+    pub base: Sym,
+    pub args: Vec<u32>,
+    pub fields: Vec<(Sym, Type)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonoMethodInstance {
+    pub base: Sym,
+    pub method: Sym,
+    pub const_args: Vec<u32>,
+    pub pascal_type: String,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+    pub is_mutating: bool,
+    pub is_realtime: bool,
+    pub is_inline: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonoInstance {
+    pub func_id: FuncId,
+    pub type_args: Vec<Type>,
+    pub mangled_name: String,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+    pub is_realtime: bool,
+    pub is_inline: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum CallTarget {
+    Free {
+        mangled_name: String,
+        is_realtime: bool,
+    },
+    DynMethod {
+        iface: Sym,
+        method: Sym,
+        is_realtime: bool,
+    },
+    ExtMethod {
+        mangled_name: String,
+        is_realtime: bool,
+    },
+    BuiltinSome {
+        inner: Type,
+    },
+    BuiltinBitcast {
+        dst: Type,
+        src: Type,
+    },
+    BuiltinCopy,
+    BuiltinIdiv,
+    FnPtrCall {
+        is_realtime: bool,
+    },
+    SpanFromArray {
+        elem: Type,
+        len: u32,
+    },
+    SpanPtr {
+        elem: Type,
+    },
+    SpanFromRaw {
+        elem: Type,
+    },
+    ArenaInit,
+    ArenaAlloc {
+        elem: Type,
+    },
+    ArenaReset,
+    ArenaClaim,
+    ArenaRemaining,
+    PtrRead,
+    PtrWrite,
+    PtrAdd,
+    PtrIsNull,
+    NullPtr,
+    ResultOk {
+        ok: Type,
+        err: Type,
+    },
+    ResultErr {
+        ok: Type,
+        err: Type,
+    },
+    DynArrPush {
+        elem: Type,
+    },
+    DynArrResize {
+        elem: Type,
+    },
+    DynArrClear {
+        elem: Type,
+    },
+    DynArrClone {
+        elem: Type,
+    },
+    DynArrSpan {
+        elem: Type,
+    },
+    BuiltinThreadId,
+    BuiltinRtTrap,
+    BuiltinMin,
+    BuiltinMax,
+    BuiltinClamp,
+    BuiltinEnableFtzDaz,
+    BuiltinPrint { newline: bool },
+    StringBytes,
+    StringCStr,
+}
+
+pub struct CheckedProgram {
+    pub structs: HashMap<Sym, StructDef>,
+    pub enums: HashMap<Sym, EnumDef>,
+    pub interfaces: HashMap<Sym, InterfaceDef>,
+    pub ext_methods: HashMap<(Type, Sym), ExtMethodSig>,
+    pub global_types: HashMap<Sym, Type>,
+    pub func_sigs: Vec<FuncSig>,
+    pub func_decl_indices: HashMap<usize, FuncId>, // Decl index -> FuncId
+    pub externs: HashMap<FuncId, ExternInfo>,
+    pub exports: Vec<(FuncId, ExportInfo)>,
+    pub mono_instances: Vec<MonoInstance>,
+    pub mono_method_instances: Vec<MonoMethodInstance>,
+    pub struct_monos: Vec<StructMonoDef>,
+    pub fn_lits: Vec<HoistedFnLit>,
+    pub fn_lit_names: HashMap<(u32, u32), String>,
+    pub align_attrs: HashMap<Sym, u32>,
+    pub uses_pointermath: bool,
+    pub uses_sysutils: bool,
+    pub call_targets: HashMap<(u32, u32), CallTarget>,
+    pub dyn_casts: HashMap<(u32, u32), (Sym, Sym)>, // cast span -> (struct_sym, iface_sym)
+    pub implicit_wraps: HashMap<(u32, u32), Type>,  // expr span -> inner type T for TOpt_T_some
+    pub bitcasts: Vec<(Type, Type)>,                // (dst, src) in first-use order
+    pub expr_types: HashMap<(u32, u32), Type>,
+    pub local_types: HashMap<(FnKey, Sym), Type>,
+    pub local_decl_types: HashMap<(u32, u32), Type>,
+    pub rt_funcs: HashSet<FnKey>,
+    pub pub_names: HashSet<Sym>,
+    pub priv_names: HashSet<Sym>,
+    pub final_effects: HashMap<FnKey, EffectSet>,
+    pub diags: Vec<Diag>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FuncSig {
+    pub id: FuncId,
+    pub name: Sym,
+    pub mangled_name: String,
+    pub generics: Vec<(Sym, Option<Sym>)>,
+    pub const_generics: Vec<(Sym, Option<Sym>)>,
+    pub gen_order: Vec<Sym>,
+    pub params: Vec<(Sym, Passing, Type)>,
+    pub ret: Type,
+    pub is_inline: bool,
+    pub is_realtime: bool,
+    pub is_cold: bool,
+    pub span: Span,
+}
+
+/// A call site where borrows of global backing stores were live in the
+/// caller; resolved after all bodies are checked (cross-function E0445).
+#[derive(Debug, Clone)]
+struct BorrowCallSite {
+    callee: Option<FnKey>,
+    span: Span,
+    live: Vec<(Sym, Sym)>, // (global root, borrowing variable)
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    ty: Type,
+    mutable: bool,
+    is_loop_var: bool,
+    initialized: bool,
+    /// Backing store this span/pointer borrows from: (root symbol, decl id; 0 = global/field).
+    borrow_origin: Option<(Sym, u32)>,
+    /// Scrutinee root this match binding aliases (zero-copy let binding).
+    match_origin: Option<(Sym, u32)>,
+    decl_id: u32,
+}
+
+pub fn check(program: &Program, interner: &Interner) -> CheckedProgram {
+    check_with_context(program, interner, &UnitContext {
+        unit_name: String::new(),
+        is_root: true,
+        imports: HashMap::new(),
+    })
+}
+
+pub fn check_with_context(
+    program: &Program,
+    interner: &Interner,
+    ctx: &UnitContext,
+) -> CheckedProgram {
+    let mut tc = TypeChecker {
+        interner,
+        ctx,
+        structs: HashMap::new(),
+        enums: HashMap::new(),
+        interfaces: HashMap::new(),
+        ext_methods: HashMap::new(),
+        global_types: HashMap::new(),
+        global_mut: HashMap::new(),
+        func_sigs: Vec::new(),
+        func_decl_indices: HashMap::new(),
+        func_by_name: HashMap::new(),
+        func_bodies: HashMap::new(),
+        externs: HashMap::new(),
+        exports: Vec::new(),
+        export_names: HashSet::new(),
+        mono_instances: Vec::new(),
+        mono_method_instances: Vec::new(),
+        mono_method_map: HashMap::new(),
+        method_decls: HashMap::new(),
+        mono_map: HashMap::new(),
+        struct_mono_defs: Vec::new(),
+        struct_mono_map: HashMap::new(),
+        current_const_params: Vec::new(),
+        current_const_subst: HashMap::new(),
+        fn_lits: Vec::new(),
+        fn_lit_names: HashMap::new(),
+        align_attrs: HashMap::new(),
+        uses_pointermath: false,
+        uses_sysutils: false,
+        in_unsafe: false,
+        call_targets: HashMap::new(),
+        dyn_casts: HashMap::new(),
+        implicit_wraps: HashMap::new(),
+        bitcasts: Vec::new(),
+        expr_types: HashMap::new(),
+        local_types: HashMap::new(),
+        local_decl_types: HashMap::new(),
+        rt_funcs: HashSet::new(),
+        pub_names: HashSet::new(),
+        priv_names: HashSet::new(),
+        fn_direct_effects: HashMap::new(),
+        fn_callees: HashMap::new(),
+        fn_direct_global_muts: HashMap::new(),
+        borrow_call_sites: Vec::new(),
+        fn_spans: HashMap::new(),
+        final_effects: HashMap::new(),
+        diags: Vec::new(),
+        current_fn: None,
+        current_ret: Type::Unit,
+        current_struct: None,
+        current_mutating: false,
+        current_is_realtime: false,
+        current_generic_env: HashMap::new(),
+        current_type_subst: HashMap::new(),
+        decl_counter: 0,
+        borrow_last_use: HashMap::new(),
+        borrow_loop_uses: HashMap::new(),
+        defer_block_ends: Vec::new(),
+        defer_depth: 0,
+    };
+    tc.run(program);
+    CheckedProgram {
+        structs: tc.structs,
+        enums: tc.enums,
+        interfaces: tc.interfaces,
+        ext_methods: tc.ext_methods,
+        global_types: tc.global_types,
+        func_sigs: tc.func_sigs,
+        func_decl_indices: tc.func_decl_indices,
+        externs: tc.externs,
+        exports: tc.exports,
+        mono_instances: tc.mono_instances,
+        mono_method_instances: tc.mono_method_instances,
+        struct_monos: tc.struct_mono_defs,
+        fn_lits: tc.fn_lits,
+        fn_lit_names: tc.fn_lit_names,
+        align_attrs: tc.align_attrs,
+        uses_pointermath: tc.uses_pointermath,
+        uses_sysutils: tc.uses_sysutils,
+        call_targets: tc.call_targets,
+        dyn_casts: tc.dyn_casts,
+        implicit_wraps: tc.implicit_wraps,
+        bitcasts: tc.bitcasts,
+        expr_types: tc.expr_types,
+        local_types: tc.local_types,
+        local_decl_types: tc.local_decl_types,
+        rt_funcs: tc.rt_funcs,
+        pub_names: tc.pub_names,
+        priv_names: tc.priv_names,
+        final_effects: tc.final_effects,
+        diags: tc.diags,
+    }
+}
+
+struct TypeChecker<'a> {
+    interner: &'a Interner,
+    ctx: &'a UnitContext,
+    structs: HashMap<Sym, StructDef>,
+    enums: HashMap<Sym, EnumDef>,
+    interfaces: HashMap<Sym, InterfaceDef>,
+    ext_methods: HashMap<(Type, Sym), ExtMethodSig>,
+    global_types: HashMap<Sym, Type>,
+    global_mut: HashMap<Sym, bool>,
+    func_sigs: Vec<FuncSig>,
+    func_decl_indices: HashMap<usize, FuncId>,
+    func_by_name: HashMap<Sym, Vec<FuncId>>,
+    func_bodies: HashMap<FuncId, Block>,
+    externs: HashMap<FuncId, ExternInfo>,
+    exports: Vec<(FuncId, ExportInfo)>,
+    export_names: HashSet<String>,
+    mono_instances: Vec<MonoInstance>,
+    mono_method_instances: Vec<MonoMethodInstance>,
+    mono_method_map: HashMap<(Sym, Sym, Vec<u32>), usize>,
+    method_decls: HashMap<(Sym, Sym), MethodDecl>,
+    mono_map: HashMap<(FuncId, Vec<Type>), usize>,
+    struct_mono_defs: Vec<StructMonoDef>,
+    struct_mono_map: HashMap<(Sym, Vec<u32>), usize>,
+    current_const_params: Vec<Sym>,
+    current_const_subst: HashMap<Sym, u32>,
+    fn_lits: Vec<HoistedFnLit>,
+    fn_lit_names: HashMap<(u32, u32), String>,
+    align_attrs: HashMap<Sym, u32>,
+    uses_pointermath: bool,
+    uses_sysutils: bool,
+    in_unsafe: bool,
+    call_targets: HashMap<(u32, u32), CallTarget>,
+    dyn_casts: HashMap<(u32, u32), (Sym, Sym)>,
+    implicit_wraps: HashMap<(u32, u32), Type>,
+    bitcasts: Vec<(Type, Type)>,
+    expr_types: HashMap<(u32, u32), Type>,
+    local_types: HashMap<(FnKey, Sym), Type>,
+    local_decl_types: HashMap<(u32, u32), Type>,
+    rt_funcs: HashSet<FnKey>,
+    pub_names: HashSet<Sym>,
+    priv_names: HashSet<Sym>,
+    fn_direct_effects: HashMap<FnKey, EffectSet>,
+    fn_callees: HashMap<FnKey, HashSet<FnKey>>,
+    fn_direct_global_muts: HashMap<FnKey, HashSet<Sym>>,
+    borrow_call_sites: Vec<BorrowCallSite>,
+    fn_spans: HashMap<FnKey, Span>,
+    final_effects: HashMap<FnKey, EffectSet>,
+    diags: Vec<Diag>,
+    current_fn: Option<FnKey>,
+    current_ret: Type,
+    current_struct: Option<Sym>,
+    current_mutating: bool,
+    current_is_realtime: bool,
+    current_generic_env: HashMap<Sym, Option<Sym>>,
+    current_type_subst: HashMap<Sym, Type>,
+    decl_counter: u32,
+    borrow_last_use: HashMap<Sym, u32>,
+    borrow_loop_uses: HashMap<Sym, Vec<(u32, u32)>>,
+    defer_block_ends: Vec<u32>,
+    defer_depth: usize,
+}
+
+impl<'a> TypeChecker<'a> {
+    fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diag::error(code, msg, span));
+    }
+
+    fn warning(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diag::warning(code, msg, span));
+    }
+
+    fn has_attr(&self, attrs: &[Attr], name: &str) -> bool {
+        attrs.iter().any(|a| self.interner.resolve(a.name) == name)
+    }
+
+    fn add_effect(&mut self, eff: EffectSet) {
+        if let Some(ref key) = self.current_fn {
+            let entry = self
+                .fn_direct_effects
+                .entry(key.clone())
+                .or_insert(EffectSet::NONE);
+            *entry = entry.union(eff);
+        }
+    }
+
+    fn add_callee(&mut self, callee: FnKey) {
+        if let Some(ref key) = self.current_fn {
+            self.fn_callees.entry(key.clone()).or_default().insert(callee);
+        }
+    }
+
+    fn run(&mut self, program: &Program) {
+        // Pre-populate imported public types and @realtime method flags
+        for imp in self.ctx.imports.values() {
+            for (&sym, sdef) in &imp.pub_structs {
+                self.structs.insert(sym, sdef.clone());
+            }
+            for (&sym, edef) in &imp.pub_enums {
+                self.enums.insert(sym, edef.clone());
+            }
+            for (&sym, idef) in &imp.pub_interfaces {
+                self.interfaces.insert(sym, idef.clone());
+            }
+            for &(st, m) in &imp.pub_method_rt {
+                self.rt_funcs.insert(FnKey::Method(st, m));
+            }
+        }
+
+        // Pass 1a: register type names (struct, enum, interface)
+        let mut seen_lower: HashMap<String, (Sym, bool, Span)> = HashMap::new(); // lower -> (sym, is_func, span)
+        for decl in &program.decls {
+            match decl {
+                Decl::Struct(s) => {
+                    self.check_top_name(&mut seen_lower, s.name, false, s.span);
+                    if self.has_attr(&s.attrs, "pub") {
+                        self.pub_names.insert(s.name);
+                    } else {
+                        self.priv_names.insert(s.name);
+                    }
+                    let mut const_params = Vec::new();
+                    for gp in &s.generics {
+                        if gp.is_const {
+                            const_params.push(gp.name);
+                        } else {
+                            self.error(
+                                "E0452",
+                                format!(
+                                    "generic struct '{}' type parameter '{}' is not supported; only const parameters (e.g. <const N: i32>) are supported on structs",
+                                    self.interner.resolve(s.name),
+                                    self.interner.resolve(gp.name)
+                                ),
+                                gp.span,
+                            );
+                        }
+                    }
+                    self.structs.insert(
+                        s.name,
+                        StructDef {
+                            name: s.name,
+                            ifaces: s.ifaces.clone(),
+                            fields: Vec::new(),
+                            methods: HashMap::new(),
+                            const_params,
+                        },
+                    );
+                }
+                Decl::Enum(e) => {
+                    self.check_top_name(&mut seen_lower, e.name, false, e.span);
+                    if self.has_attr(&e.attrs, "pub") {
+                        self.pub_names.insert(e.name);
+                    } else {
+                        self.priv_names.insert(e.name);
+                    }
+                    self.enums.insert(
+                        e.name,
+                        EnumDef {
+                            name: e.name,
+                            cases: Vec::new(),
+                            has_payload: false,
+                        },
+                    );
+                }
+                Decl::Interface(i) => {
+                    self.check_top_name(&mut seen_lower, i.name, false, i.span);
+                    if self.has_attr(&i.attrs, "pub") {
+                        self.pub_names.insert(i.name);
+                    } else {
+                        self.priv_names.insert(i.name);
+                    }
+                    self.interfaces.insert(
+                        i.name,
+                        InterfaceDef {
+                            name: i.name,
+                            methods: Vec::new(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1b: resolve interfaces, structs, enums, globals, functions
+        for (decl_idx, decl) in program.decls.iter().enumerate() {
+            match decl {
+                Decl::Interface(iface) => {
+                    let mut methods = Vec::new();
+                    for m in &iface.methods {
+                        let mut params = Vec::new();
+                        for p in &m.params {
+                            params.push((p.name, p.passing, self.resolve_type(&p.ty)));
+                        }
+                        let ret = match &m.ret {
+                            Some(r) => {
+                                let rt = self.resolve_type(r);
+                                if rt.contains_dyn() {
+                                    self.error("E0418", "dyn interface cannot be a return type", r.span());
+                                }
+                                rt
+                            }
+                            None => Type::Unit,
+                        };
+                        methods.push(InterfaceMethodSig {
+                            name: m.name,
+                            is_mutating: m.is_mutating,
+                            is_realtime: self.has_attr(&m.attrs, "realtime"),
+                            params,
+                            ret,
+                        });
+                    }
+                    if let Some(def) = self.interfaces.get_mut(&iface.name) {
+                        def.methods = methods;
+                    }
+                }
+                Decl::Struct(s) => {
+                    if let Some(al) = self.parse_align_attr(&s.attrs) {
+                        self.align_attrs.insert(s.name, al);
+                    }
+                    if s.fields.is_empty() {
+                        self.error(
+                            "E0432",
+                            format!("empty struct '{}' is not allowed", self.interner.resolve(s.name)),
+                            s.span,
+                        );
+                    }
+                    let struct_const_params: Vec<Sym> = s
+                        .generics
+                        .iter()
+                        .filter(|g| g.is_const)
+                        .map(|g| g.name)
+                        .collect();
+                    // Methods on const-generic structs are monomorphized per
+                    // const-argument tuple at call sites (see
+                    // instantiate_mono_method); only method-level generics
+                    // and interface conformance remain E0452 (below / pass 1d).
+                    let saved_const_params = std::mem::replace(
+                        &mut self.current_const_params,
+                        struct_const_params.clone(),
+                    );
+                    let mut fields = Vec::new();
+                    for f in &s.fields {
+                        if f.init.is_some() {
+                            self.error(
+                                "E0414",
+                                "struct fields cannot have default initializers; use constructor",
+                                f.span,
+                            );
+                        }
+                        let ft = self.resolve_type(&f.ty);
+                        if ft.contains_dyn() {
+                            self.error("E0418", "dyn interface cannot be a struct field", f.span);
+                        }
+                        fields.push((f.name, ft));
+                    }
+                    // Keep the struct's const params active while resolving
+                    // method signatures so e.g. `-> Arr<N>` becomes StructParam.
+                    let mut methods = HashMap::new();
+                    for m in &s.methods {
+                        if !struct_const_params.is_empty() && !m.func.generics.is_empty() {
+                            self.error(
+                                "E0452",
+                                format!(
+                                    "method '{}' on const-generic struct '{}' cannot have its own generic parameters",
+                                    self.interner.resolve(m.func.name),
+                                    self.interner.resolve(s.name)
+                                ),
+                                m.span,
+                            );
+                        }
+                        if m.func.body.is_some() {
+                            self.method_decls.insert((s.name, m.func.name), m.clone());
+                        }
+                        let mut params = Vec::new();
+                        for p in &m.func.params {
+                            params.push((p.name, p.passing, self.resolve_type(&p.ty)));
+                        }
+                        let ret = match &m.func.ret {
+                            Some(r) => {
+                                let rt = self.resolve_type(r);
+                                if rt.contains_dyn() {
+                                    self.error("E0418", "dyn interface cannot be a return type", r.span());
+                                }
+                                rt
+                            }
+                            None => Type::Unit,
+                        };
+                        let is_realtime = self.has_attr(&m.attrs, "realtime");
+                        let is_cold = self.has_attr(&m.attrs, "cold");
+                        let is_inline = self.has_attr(&m.attrs, "inline");
+                        let key = FnKey::Method(s.name, m.func.name);
+                        self.fn_spans.insert(key.clone(), m.span);
+                        if is_realtime {
+                            self.rt_funcs.insert(key);
+                        }
+                        methods.insert(
+                            m.func.name,
+                            MethodSig {
+                                name: m.func.name,
+                                is_mutating: m.is_mutating,
+                                is_realtime,
+                                is_cold,
+                                is_inline,
+                                params,
+                                ret,
+                            },
+                        );
+                    }
+                    self.current_const_params = saved_const_params;
+                    if let Some(def) = self.structs.get_mut(&s.name) {
+                        def.fields = fields;
+                        def.methods = methods;
+                    }
+                }
+                Decl::Enum(e) => {
+                    let mut cases = Vec::new();
+                    let mut has_payload = false;
+                    for c in &e.cases {
+                        let mut payload_tys = Vec::new();
+                        for pt in &c.payload {
+                            payload_tys.push(self.resolve_type(pt));
+                        }
+                        if !payload_tys.is_empty() {
+                            has_payload = true;
+                        }
+                        cases.push((c.name, payload_tys));
+                    }
+                    if let Some(def) = self.enums.get_mut(&e.name) {
+                        def.cases = cases;
+                        def.has_payload = has_payload;
+                    }
+                }
+                Decl::Const { attrs, name, ty, span, .. } => {
+                    self.check_top_name(&mut seen_lower, *name, false, *span);
+                    if self.has_attr(attrs, "pub") {
+                        self.pub_names.insert(*name);
+                    } else {
+                        self.priv_names.insert(*name);
+                    }
+                    let resolved = self.resolve_type(ty);
+                    self.global_types.insert(*name, resolved);
+                    self.global_mut.insert(*name, false);
+                }
+                Decl::Var { attrs, name, ty, span, .. } => {
+                    self.check_top_name(&mut seen_lower, *name, false, *span);
+                    if let Some(al) = self.parse_align_attr(attrs) {
+                        self.align_attrs.insert(*name, al);
+                    }
+                    let resolved = self.resolve_type(ty);
+                    self.global_types.insert(*name, resolved);
+                    self.global_mut.insert(*name, true);
+                }
+                Decl::Func(f) => {
+                    self.check_top_name(&mut seen_lower, f.name, true, f.span);
+                    if !self.ctx.is_root && self.interner.resolve(f.name) == "main" {
+                        self.error(
+                            "E0441",
+                            "non-root unit cannot define 'main'",
+                            f.span,
+                        );
+                    }
+                    let is_pub = self.has_attr(&f.attrs, "pub");
+                    if is_pub {
+                        self.pub_names.insert(f.name);
+                    } else {
+                        self.priv_names.insert(f.name);
+                    }
+                    self.current_generic_env.clear();
+                    let mut generics = Vec::new();
+                    let mut const_generics = Vec::new();
+                    let mut gen_order = Vec::new();
+                    for gp in &f.generics {
+                        gen_order.push(gp.name);
+                        if gp.is_const {
+                            if let Some(c) = gp.constraint {
+                                let cs = self.interner.resolve(c);
+                                if !matches!(cs, "i32" | "u32" | "i64" | "u64") {
+                                    self.error(
+                                        "E0452",
+                                        format!(
+                                            "const generic '{}' must be constrained by an integer type",
+                                            self.interner.resolve(gp.name)
+                                        ),
+                                        gp.span,
+                                    );
+                                }
+                            }
+                            const_generics.push((gp.name, gp.constraint));
+                        } else {
+                            self.current_generic_env.insert(gp.name, gp.constraint);
+                            generics.push((gp.name, gp.constraint));
+                        }
+                    }
+                    let saved_func_const_params = std::mem::replace(
+                        &mut self.current_const_params,
+                        const_generics.iter().map(|(n, _)| *n).collect(),
+                    );
+                    let mut params = Vec::new();
+                    for p in &f.params {
+                        let pt = self.resolve_type(&p.ty);
+                        if is_pub && self.type_uses_private(&pt) {
+                            self.error(
+                                "E0442",
+                                "@pub function exposes private type in parameter",
+                                p.span,
+                            );
+                        }
+                        params.push((p.name, p.passing, pt));
+                    }
+                    let ret = match &f.ret {
+                        Some(r) => {
+                            let rt = self.resolve_type(r);
+                            if rt.contains_dyn() {
+                                self.error("E0418", "dyn interface cannot be a return type", r.span());
+                            }
+                            if is_pub && self.type_uses_private(&rt) {
+                                self.error(
+                                    "E0442",
+                                    "@pub function exposes private type in return type",
+                                    r.span(),
+                                );
+                            }
+                            rt
+                        }
+                        None => Type::Unit,
+                    };
+                    self.current_generic_env.clear();
+                    self.current_const_params = saved_func_const_params;
+
+                    let id = self.func_sigs.len();
+                    let is_inline = self.has_attr(&f.attrs, "inline");
+                    let is_realtime = self.has_attr(&f.attrs, "realtime");
+                    let is_cold = self.has_attr(&f.attrs, "cold");
+                    let key = FnKey::Free(id);
+                    self.fn_spans.insert(key.clone(), f.span);
+                    if is_realtime && generics.is_empty() {
+                        self.rt_funcs.insert(key.clone());
+                    }
+
+                    // Validate @effect, @extern, @export attributes
+                    let declared_eff = self.parse_effect_attr(&f.attrs);
+                    let has_extern = self.has_attr(&f.attrs, "extern");
+                    let has_export = self.has_attr(&f.attrs, "export");
+                    if has_extern {
+                        if f.body.is_some() {
+                            self.error("E0435", "@extern function cannot have a body", f.span);
+                        }
+                        if declared_eff.is_none() {
+                            self.error("E0433", "@extern function requires @effect(...)", f.span);
+                        } else if let Some(eff) = declared_eff {
+                            self.fn_direct_effects.insert(key.clone(), eff);
+                        }
+                        let info = self.parse_extern_attr(&f.attrs, f.name);
+                        self.externs.insert(id, info);
+                    }
+                    if has_export {
+                        if f.body.is_none() {
+                            self.error("E0435", "@export function must have a body", f.span);
+                        }
+                        if declared_eff.is_none() {
+                            self.error("E0433", "@export function requires @effect(...)", f.span);
+                        }
+                        if !generics.is_empty() {
+                            self.error("E0434", "@export cannot be applied to generic function", f.span);
+                        }
+                        let info = self.parse_export_attr(&f.attrs, f.name);
+                        if !self.export_names.insert(info.export_name.clone()) {
+                            self.error(
+                                "E0434",
+                                format!("duplicate @export name '{}'", info.export_name),
+                                f.span,
+                            );
+                        }
+                        self.exports.push((id, info));
+                    }
+
+                    let sig = FuncSig {
+                        id,
+                        name: f.name,
+                        mangled_name: mangle_pascal_ident(self.interner.resolve(f.name)),
+                        generics,
+                        const_generics,
+                        gen_order,
+                        params,
+                        ret,
+                        is_inline,
+                        is_realtime,
+                        is_cold,
+                        span: f.span,
+                    };
+                    self.func_sigs.push(sig);
+                    self.func_decl_indices.insert(decl_idx, id);
+                    self.func_by_name.entry(f.name).or_default().push(id);
+                    if let Some(body) = &f.body {
+                        self.func_bodies.insert(id, body.clone());
+                    }
+                }
+                Decl::Extension(ext) => {
+                    let target_ty = self.resolve_type(&ext.target);
+                    for m in &ext.methods {
+                        let mut params = Vec::new();
+                        for p in &m.func.params {
+                            params.push((p.name, p.passing, self.resolve_type(&p.ty)));
+                        }
+                        let ret = match &m.func.ret {
+                            Some(r) => self.resolve_type(r),
+                            None => Type::Unit,
+                        };
+                        let is_realtime = self.has_attr(&m.attrs, "realtime");
+                        let is_inline = self.has_attr(&m.attrs, "inline");
+                        let mname = mangle_pascal_ident(self.interner.resolve(m.func.name));
+                        let mangled_name =
+                            format!("{}_{mname}", target_ty.pascal_type(self.interner));
+                        let key = FnKey::ExtMethod(target_ty.clone(), m.func.name);
+                        self.fn_spans.insert(key.clone(), m.span);
+                        if is_realtime {
+                            self.rt_funcs.insert(key);
+                        }
+                        self.ext_methods.insert(
+                            (target_ty.clone(), m.func.name),
+                            ExtMethodSig {
+                                target: target_ty.clone(),
+                                name: m.func.name,
+                                mangled_name,
+                                is_mutating: m.is_mutating,
+                                is_realtime,
+                                is_inline,
+                                params,
+                                ret,
+                            },
+                        );
+                    }
+                }
+                Decl::Module { .. } | Decl::Import { .. } | Decl::PasUses { .. } | Decl::Error(_) => {}
+            }
+        }
+
+        // Pass 1c: compute overload mangled names & detect duplicate signatures (E0421)
+        let overload_groups: Vec<Vec<FuncId>> = self.func_by_name.values().cloned().collect();
+        for group in overload_groups {
+            if group.len() > 1 {
+                let mut seen_sigs: HashSet<Vec<Type>> = HashSet::new();
+                for &fid in &group {
+                    let param_tys: Vec<Type> = self.func_sigs[fid]
+                        .params
+                        .iter()
+                        .map(|(_, _, t)| t.clone())
+                        .collect();
+                    if !seen_sigs.insert(param_tys.clone()) {
+                        let sp = self.func_sigs[fid].span;
+                        let name = self.interner.resolve(self.func_sigs[fid].name);
+                        self.error(
+                            "E0421",
+                            format!("duplicate function signature for '{name}'"),
+                            sp,
+                        );
+                    }
+                    if self.func_sigs[fid].generics.is_empty() {
+                        let base = mangle_pascal_ident(self.interner.resolve(self.func_sigs[fid].name));
+                        let codes: Vec<String> = param_tys
+                            .iter()
+                            .map(|t| t.mangle_code(self.interner))
+                            .collect();
+                        self.func_sigs[fid].mangled_name = format!("{base}__{}", codes.join("_"));
+                    }
+                }
+            }
+        }
+
+        // Pass 1d: check struct interface conformances (E0417)
+        let struct_syms: Vec<Sym> = self.structs.keys().copied().collect();
+        for ssym in struct_syms {
+            let sdef = self.structs[&ssym].clone();
+            for &isym in &sdef.ifaces {
+                if !sdef.const_params.is_empty() {
+                    self.error(
+                        "E0452",
+                        format!(
+                            "interface conformance on const-generic struct '{}' is not yet supported",
+                            self.interner.resolve(ssym)
+                        ),
+                        Span::default(),
+                    );
+                    continue;
+                }
+                let idef = match self.interfaces.get(&isym).cloned() {
+                    Some(d) => d,
+                    None => {
+                        self.error(
+                            "E0401",
+                            format!("unknown interface '{}'", self.interner.resolve(isym)),
+                            Span::default(),
+                        );
+                        continue;
+                    }
+                };
+                for im in &idef.methods {
+                    match sdef.methods.get(&im.name) {
+                        None => {
+                            self.error(
+                                "E0417",
+                                format!(
+                                    "struct '{}' does not implement method '{}' of interface '{}'",
+                                    self.interner.resolve(ssym),
+                                    self.interner.resolve(im.name),
+                                    self.interner.resolve(isym)
+                                ),
+                                Span::default(),
+                            );
+                        }
+                        Some(sm) => {
+                            let params_match = sm.params.len() == im.params.len()
+                                && sm
+                                    .params
+                                    .iter()
+                                    .zip(im.params.iter())
+                                    .all(|((_, p1, t1), (_, p2, t2))| p1 == p2 && t1 == t2);
+                            if !params_match
+                                || sm.ret != im.ret
+                                || sm.is_mutating != im.is_mutating
+                            {
+                                self.error(
+                                    "E0417",
+                                    format!(
+                                        "method '{}' in struct '{}' does not match signature in interface '{}'",
+                                        self.interner.resolve(im.name),
+                                        self.interner.resolve(ssym),
+                                        self.interner.resolve(isym)
+                                    ),
+                                    Span::default(),
+                                );
+                            }
+                            // L4: if interface method is @realtime, mark implementing method for @realtime check
+                            if im.is_realtime {
+                                self.rt_funcs.insert(FnKey::Method(ssym, im.name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: check initializers, methods, and function bodies
+        for (decl_idx, decl) in program.decls.iter().enumerate() {
+            match decl {
+                Decl::Const { name, value, .. } => {
+                    if let Some(ty) = self.global_types.get(name).cloned() {
+                        let empty_scopes: Vec<HashMap<Sym, VarInfo>> = Vec::new();
+                        self.check_expr(value, &ty, &empty_scopes);
+                    }
+                }
+                Decl::Var { name, init, .. } => {
+                    if let Some(init_expr) = init {
+                        if let Some(ty) = self.global_types.get(name).cloned() {
+                            let empty_scopes: Vec<HashMap<Sym, VarInfo>> = Vec::new();
+                            self.check_expr(init_expr, &ty, &empty_scopes);
+                        }
+                    }
+                }
+                Decl::Struct(s) => {
+                    // Const-generic struct methods are checked per
+                    // monomorphization (instantiate_mono_method), not as a
+                    // single template body.
+                    let is_const_generic = self
+                        .structs
+                        .get(&s.name)
+                        .map(|d| !d.const_params.is_empty())
+                        .unwrap_or(false);
+                    if !is_const_generic {
+                        for m in &s.methods {
+                            if let Some(body) = &m.func.body {
+                                self.check_method(s.name, m, body);
+                            }
+                        }
+                    }
+                }
+                Decl::Func(f) => {
+                    if let Some(&fid) = self.func_decl_indices.get(&decl_idx) {
+                        if let Some(body) = &f.body {
+                            if let Some(declared) =
+                                self.parse_effect_attr_named(&f.attrs, "pas_effect", "E0450")
+                            {
+                                let key = FnKey::Free(fid);
+                                let entry = self
+                                    .fn_direct_effects
+                                    .entry(key)
+                                    .or_insert(EffectSet::NONE);
+                                *entry = entry.union(declared);
+                                if self.func_sigs[fid].is_realtime
+                                    && declared.has_rt_forbidden()
+                                {
+                                    self.error(
+                                        "E0450",
+                                        "@pas_effect declares realtime-forbidden effects on an @realtime function",
+                                        f.span,
+                                    );
+                                }
+                            }
+                            self.check_func_body(fid, body, None);
+                        }
+                    }
+                }
+                Decl::Extension(ext) => {
+                    let target_ty = self.resolve_type(&ext.target);
+                    for m in &ext.methods {
+                        if let Some(body) = &m.func.body {
+                            self.check_ext_method(&target_ty, m, body);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 3: Effect fixpoint propagation & @realtime verification (E0301)
+        self.verify_effects();
+        // Cross-function global borrow verification (E0445 extension)
+        self.verify_borrow_calls();
+    }
+
+    fn verify_effects(&mut self) {
+        let mut effects = self.fn_direct_effects.clone();
+        loop {
+            let mut changed = false;
+            let keys: Vec<FnKey> = self.fn_callees.keys().cloned().collect();
+            for k in keys {
+                let mut cur = effects.get(&k).copied().unwrap_or(EffectSet::NONE);
+                if let Some(callees) = self.fn_callees.get(&k) {
+                    for c in callees {
+                        let ce = effects.get(c).copied().unwrap_or(EffectSet::NONE);
+                        let merged = cur.union(ce);
+                        if merged != cur {
+                            cur = merged;
+                            changed = true;
+                        }
+                    }
+                }
+                effects.insert(k, cur);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let rt_list: Vec<FnKey> = self.rt_funcs.iter().cloned().collect();
+        for key in rt_list {
+            let eff = effects.get(&key).copied().unwrap_or(EffectSet::NONE);
+            if eff.has_rt_forbidden() {
+                let span = self.fn_spans.get(&key).copied().unwrap_or_default();
+                self.error(
+                    "E0301",
+                    "@realtime function uses forbidden effect (Alloc/StringOp)",
+                    span,
+                );
+            }
+        }
+        self.final_effects = effects;
+    }
+
+    /// Cross-function E0445: a call whose callee (transitively) mutates a
+    /// global backing store invalidates the caller's live span/pointer to
+    /// that global. Unknown callees (dyn/function pointer) are treated
+    /// conservatively as mutating any global.
+    fn verify_borrow_calls(&mut self) {
+        let mut closure = self.fn_direct_global_muts.clone();
+        loop {
+            let mut changed = false;
+            let keys: Vec<FnKey> = self.fn_callees.keys().cloned().collect();
+            for k in keys {
+                let mut cur = closure.get(&k).cloned().unwrap_or_default();
+                if let Some(callees) = self.fn_callees.get(&k) {
+                    for c in callees {
+                        if let Some(cs) = closure.get(c).cloned() {
+                            for g in cs {
+                                if cur.insert(g) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                closure.insert(k, cur);
+            }
+            if !changed {
+                break;
+            }
+        }
+        let sites = std::mem::take(&mut self.borrow_call_sites);
+        let mut emitted: HashSet<(u32, u32, Sym, Sym)> = HashSet::new();
+        for site in sites {
+            for (root, var) in &site.live {
+                let bad = match &site.callee {
+                    Some(c) => closure
+                        .get(c)
+                        .map(|set| set.contains(root))
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if bad && emitted.insert((site.span.lo, site.span.hi, *root, *var)) {
+                    let msg = if site.callee.is_some() {
+                        format!(
+                            "call may mutate global '{}' while its borrowed span/pointer '{}' is still live (span invalidation across call)",
+                            self.interner.resolve(*root),
+                            self.interner.resolve(*var)
+                        )
+                    } else {
+                        format!(
+                            "call may mutate global '{}' while its borrowed span/pointer '{}' is still live (span invalidation across unknown/dyn call)",
+                            self.interner.resolve(*root),
+                            self.interner.resolve(*var)
+                        )
+                    };
+                    self.error("E0445", msg, site.span);
+                }
+            }
+        }
+    }
+
+    fn type_uses_private(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(s) | Type::Enum(s) | Type::DynInterface(s) => self.priv_names.contains(s),
+            Type::Array { elem, .. } => self.type_uses_private(elem),
+            Type::Optional(inner) => self.type_uses_private(inner),
+            _ => false,
+        }
+    }
+
+    fn check_top_name(
+        &mut self,
+        seen: &mut HashMap<String, (Sym, bool, Span)>,
+        name: Sym,
+        is_func: bool,
+        span: Span,
+    ) {
+        let s = self.interner.resolve(name);
+        if matches!(s, "some" | "none" | "idiv" | "bitcast" | "fma" | "copy") {
+            self.error("E0422", format!("cannot redefine builtin '{s}'"), span);
+            return;
+        }
+        let lower = s.to_ascii_lowercase();
+        if let Some(&(prev_sym, prev_is_func, _)) = seen.get(&lower) {
+            if prev_sym == name && is_func && prev_is_func {
+                // Allowed: function overload group (checked for duplicate sig in Pass 1c)
+                return;
+            }
+            if prev_sym == name {
+                self.error("E0421", format!("duplicate declaration '{s}'"), span);
+            } else {
+                let prev_s = self.interner.resolve(prev_sym);
+                self.error(
+                    "E0415",
+                    format!("identifier '{s}' collides case-insensitively with '{prev_s}'"),
+                    span,
+                );
+            }
+        } else {
+            seen.insert(lower, (name, is_func, span));
+        }
+    }
+
+    fn resolve_type(&mut self, ty: &TypeExpr) -> Type {
+        match ty {
+            TypeExpr::Func {
+                is_realtime,
+                params,
+                ret,
+                ..
+            } => {
+                let ps: Vec<Type> = params.iter().map(|p| self.resolve_type(p)).collect();
+                let rt = ret
+                    .as_ref()
+                    .map(|r| self.resolve_type(r))
+                    .unwrap_or(Type::Unit);
+                Type::FuncPtr {
+                    is_realtime: *is_realtime,
+                    params: ps,
+                    ret: Box::new(rt),
+                }
+            }
+            TypeExpr::Dyn { iface, span } => {
+                if self.interfaces.contains_key(iface) {
+                    Type::DynInterface(*iface)
+                } else {
+                    self.error(
+                        "E0401",
+                        format!("unknown interface '{}'", self.interner.resolve(*iface)),
+                        *span,
+                    );
+                    Type::Error
+                }
+            }
+            TypeExpr::Named { path, args, span } => {
+                if path.len() == 1 {
+                    let sym = path[0];
+                    if let Some(subst) = self.current_type_subst.get(&sym) {
+                        return subst.clone();
+                    }
+                    if let Some(&constraint) = self.current_generic_env.get(&sym) {
+                        return Type::GenericParam {
+                            name: sym,
+                            constraint,
+                        };
+                    }
+                    match self.interner.resolve(sym) {
+                        "i8" => Type::I8,
+                        "i16" => Type::I16,
+                        "i32" => Type::I32,
+                        "i64" => Type::I64,
+                        "u8" => Type::U8,
+                        "u16" => Type::U16,
+                        "u32" => Type::U32,
+                        "u64" => Type::U64,
+                        "f32" => Type::F32,
+                        "f64" => Type::F64,
+                        "bool" => Type::Bool,
+                        "String" => Type::String,
+                        "Arena" => {
+                            self.uses_pointermath = true;
+                            Type::Arena
+                        }
+                        "Span" => {
+                            self.uses_pointermath = true;
+                            if args.len() != 1 {
+                                self.error("E0403", "Span<T> expects 1 type argument", *span);
+                                Type::Error
+                            } else {
+                                Type::Span(Box::new(self.resolve_type(&args[0])))
+                            }
+                        }
+                        "Ptr" => {
+                            self.uses_pointermath = true;
+                            if args.len() != 1 {
+                                self.error("E0403", "Ptr<T> expects 1 type argument", *span);
+                                Type::Error
+                            } else {
+                                Type::Ptr(Box::new(self.resolve_type(&args[0])))
+                            }
+                        }
+                        "MutPtr" => {
+                            self.uses_pointermath = true;
+                            if args.len() != 1 {
+                                self.error("E0403", "MutPtr<T> expects 1 type argument", *span);
+                                Type::Error
+                            } else {
+                                Type::MutPtr(Box::new(self.resolve_type(&args[0])))
+                            }
+                        }
+                        "Result" => {
+                            if args.len() != 2 {
+                                self.error("E0403", "Result<T, E> expects 2 type arguments", *span);
+                                Type::Error
+                            } else {
+                                Type::Result {
+                                    ok: Box::new(self.resolve_type(&args[0])),
+                                    err: Box::new(self.resolve_type(&args[1])),
+                                }
+                            }
+                        }
+                        _ => {
+                            if self.structs.contains_key(&sym) {
+                                let const_params = self
+                                    .structs
+                                    .get(&sym)
+                                    .map(|d| d.const_params.clone())
+                                    .unwrap_or_default();
+                                if const_params.is_empty() {
+                                    if !args.is_empty() {
+                                        self.error(
+                                            "E0452",
+                                            format!(
+                                                "struct '{}' takes no generic arguments",
+                                                self.interner.resolve(sym)
+                                            ),
+                                            *span,
+                                        );
+                                    }
+                                    Type::Struct(sym)
+                                } else if args.len() == const_params.len()
+                                    && args.iter().all(|a| {
+                                        matches!(a, TypeExpr::Named { path, .. } if path.len() == 1
+                                            && self.current_const_params.contains(&path[0]))
+                                    })
+                                {
+                                    let pnames: Vec<Sym> = args
+                                        .iter()
+                                        .map(|a| match a {
+                                            TypeExpr::Named { path, .. } => path[0],
+                                            _ => unreachable!(),
+                                        })
+                                        .collect();
+                                    let tfields = self
+                                        .structs
+                                        .get(&sym)
+                                        .map(|d| d.fields.clone())
+                                        .unwrap_or_default();
+                                    Type::StructParam {
+                                        base: sym,
+                                        params: pnames,
+                                        const_params: const_params.clone(),
+                                        fields: tfields,
+                                    }
+                                } else if let Some(vals) =
+                                    self.collect_const_args(&sym, &const_params, args, *span)
+                                {
+                                    self.instantiate_struct_mono(sym, vals)
+                                } else {
+                                    Type::Error
+                                }
+                            } else if self.enums.contains_key(&sym) {
+                                Type::Enum(sym)
+                            } else {
+                                self.error(
+                                    "E0401",
+                                    format!("unknown type '{}'", self.interner.resolve(sym)),
+                                    *span,
+                                );
+                                Type::Error
+                            }
+                        }
+                    }
+                } else {
+                    self.error("E0401", "unknown qualified type", *span);
+                    Type::Error
+                }
+            }
+            TypeExpr::Array { elem, len, span } => {
+                let elem_ty = self.resolve_type(elem);
+                if elem_ty.contains_dyn() {
+                    self.error("E0418", "dyn/Span cannot be an array element", *span);
+                }
+                if let Some(len_expr) = len {
+                    if let Expr::Ident { name, .. } = len_expr.as_ref() {
+                        if let Some(&v) = self.current_const_subst.get(name) {
+                            return Type::Array {
+                                elem: Box::new(elem_ty),
+                                len: v,
+                            };
+                        }
+                        if self.current_const_params.contains(name) {
+                            return Type::ParamArray {
+                                elem: Box::new(elem_ty),
+                                param: *name,
+                            };
+                        }
+                    }
+                }
+                match len {
+                    Some(len_expr) => match self.eval_const_len(len_expr) {
+                        Some(n) if n >= 1 => Type::Array {
+                            elem: Box::new(elem_ty),
+                            len: n,
+                        },
+                        _ => {
+                            self.error(
+                                "E0403",
+                                "fixed array length must be a positive integer constant",
+                                *span,
+                            );
+                            Type::Error
+                        }
+                    },
+                    None => Type::DynArray(Box::new(elem_ty)),
+                }
+            }
+            TypeExpr::Optional { inner, .. } => {
+                let it = self.resolve_type(inner);
+                Type::Optional(Box::new(it))
+            }
+            TypeExpr::ConstArg { value, span } => {
+                if *value >= 1 && *value <= u32::MAX as u128 {
+                    Type::ConstValue(*value as u32)
+                } else {
+                    self.error("E0452", "const generic argument must be a positive integer", *span);
+                    Type::Error
+                }
+            }
+            TypeExpr::Error(_) => Type::Error,
+        }
+    }
+
+    fn parse_align_attr(&mut self, attrs: &[Attr]) -> Option<u32> {
+        let attr = attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == "align")?;
+        if let Some(arg) = attr.args.first() {
+            if let AttrVal::Int(n) = arg.value {
+                if n == 16 || n == 32 {
+                    return Some(n as u32);
+                }
+            }
+        }
+        self.error("E0403", "@align only supports 16 or 32", attr.span);
+        None
+    }
+
+    fn parse_effect_attr(&mut self, attrs: &[Attr]) -> Option<EffectSet> {
+        self.parse_effect_attr_named(attrs, "effect", "E0433")
+    }
+
+    fn parse_effect_attr_named(
+        &mut self,
+        attrs: &[Attr],
+        attr_name: &'static str,
+        err_code: &'static str,
+    ) -> Option<EffectSet> {
+        let attr = attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == attr_name)?;
+        let mut set = EffectSet::NONE;
+        for arg in &attr.args {
+            match &arg.value {
+                AttrVal::Ident(sym) => match self.interner.resolve(*sym) {
+                    "none" => {}
+                    "alloc" => set = set.union(EffectSet::ALLOC),
+                    "stringop" => set = set.union(EffectSet::STRING_OP),
+                    "exception" => set = set.union(EffectSet::EXCEPTION),
+                    "io" => set = set.union(EffectSet::IO),
+                    other => {
+                        self.error(err_code, format!("unknown effect name '{other}'"), arg.span);
+                    }
+                },
+                _ => {
+                    self.error(err_code, format!("invalid @{attr_name} argument"), arg.span);
+                }
+            }
+        }
+        Some(set)
+    }
+
+    /// Apply a `@pas_effect(...)` declaration: union it into the function's
+    /// direct effects (so realtime callers are E0301-checked against it)
+    /// and reject forbidden effects declared on @realtime functions.
+    fn apply_pas_effect(&mut self, attrs: &[Attr], is_realtime: bool, span: Span) {
+        if let Some(declared) = self.parse_effect_attr_named(attrs, "pas_effect", "E0450") {
+            if is_realtime && declared.has_rt_forbidden() {
+                self.error(
+                    "E0450",
+                    "@pas_effect declares realtime-forbidden effects on an @realtime function",
+                    span,
+                );
+            }
+            self.add_effect(declared);
+        }
+    }
+
+    fn parse_extern_attr(&self, attrs: &[Attr], fn_name: Sym) -> ExternInfo {
+        let mut sym_name = self.interner.resolve(fn_name).to_string();
+        let mut lib = None;
+        let mut cc = "cdecl".to_string();
+        if let Some(attr) = attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == "extern")
+        {
+            for arg in &attr.args {
+                if let Some(lbl) = arg.label {
+                    match self.interner.resolve(lbl) {
+                        "name" => {
+                            if let AttrVal::Str(s) = arg.value {
+                                sym_name = self.interner.resolve(s).to_string();
+                            }
+                        }
+                        "lib" => {
+                            if let AttrVal::Str(s) = arg.value {
+                                lib = Some(self.interner.resolve(s).to_string());
+                            }
+                        }
+                        "cc" => {
+                            if let AttrVal::Ident(s) = arg.value {
+                                cc = self.interner.resolve(s).to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ExternInfo { sym_name, lib, cc }
+    }
+
+    fn parse_export_attr(&self, attrs: &[Attr], fn_name: Sym) -> ExportInfo {
+        let mut export_name = self.interner.resolve(fn_name).to_string();
+        let mut cc = "cdecl".to_string();
+        if let Some(attr) = attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == "export")
+        {
+            for arg in &attr.args {
+                if let Some(lbl) = arg.label {
+                    match self.interner.resolve(lbl) {
+                        "name" => {
+                            if let AttrVal::Str(s) = arg.value {
+                                export_name = self.interner.resolve(s).to_string();
+                            }
+                        }
+                        "cc" => {
+                            if let AttrVal::Ident(s) = arg.value {
+                                cc = self.interner.resolve(s).to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ExportInfo { export_name, cc }
+    }
+
+    fn check_ext_method(&mut self, target_ty: &Type, m: &MethodDecl, body: &Block) {
+        let sig = match self.ext_methods.get(&(target_ty.clone(), m.func.name)).cloned() {
+            Some(s) => s,
+            None => return,
+        };
+        let key = FnKey::ExtMethod(target_ty.clone(), m.func.name);
+        self.current_fn = Some(key);
+        self.current_ret = sig.ret.clone();
+        self.current_struct = match target_ty {
+            Type::Struct(s) => Some(*s),
+            _ => None,
+        };
+        self.current_mutating = m.is_mutating;
+        self.current_is_realtime = sig.is_realtime;
+        self.apply_pas_effect(&m.func.attrs, sig.is_realtime, m.func.span);
+
+        let mut scope = HashMap::new();
+        for (p_name, p_pass, p_ty) in &sig.params {
+            scope.insert(
+                *p_name,
+                VarInfo {
+                    borrow_origin: None,
+                            match_origin: None,
+                    decl_id: 0,
+                    ty: p_ty.clone(),
+                    mutable: *p_pass == Passing::InOut,
+                    is_loop_var: false,
+                    initialized: true,
+                },
+            );
+        }
+
+        let mut scopes = vec![scope];
+        let borrow_saved = self.borrow_enter(body);
+        let always_returns = self.check_block(body, &mut scopes);
+        self.borrow_exit(borrow_saved);
+
+        if sig.ret != Type::Unit && sig.ret != Type::Error && !always_returns {
+            self.error(
+                "E0424",
+                format!(
+                    "not all control paths return a value in extension method '{}'",
+                    self.interner.resolve(m.func.name)
+                ),
+                m.span,
+            );
+        }
+
+        self.current_fn = None;
+        self.current_struct = None;
+        self.current_mutating = false;
+        self.current_is_realtime = false;
+    }
+
+    fn collect_const_args(
+        &mut self,
+        base: &Sym,
+        const_params: &[Sym],
+        args: &[TypeExpr],
+        span: Span,
+    ) -> Option<Vec<u32>> {
+        let base_name = self.interner.resolve(*base).to_string();
+        if args.len() != const_params.len() {
+            self.error(
+                "E0452",
+                format!(
+                    "struct '{}' expects {} const generic arguments, found {}",
+                    base_name,
+                    const_params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        let mut vals = Vec::new();
+        for a in args {
+            match a {
+                TypeExpr::ConstArg { value, .. } if *value >= 1 && *value <= u32::MAX as u128 => {
+                    vals.push(*value as u32);
+                }
+                _ => {
+                    self.error(
+                        "E0452",
+                        format!(
+                            "const generic arguments of '{}' must be positive integer literals",
+                            base_name
+                        ),
+                        a.span(),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(vals)
+    }
+
+    fn instantiate_struct_mono(&mut self, base: Sym, vals: Vec<u32>) -> Type {
+        let key = (base, vals.clone());
+        if let Some(&idx) = self.struct_mono_map.get(&key) {
+            let def = &self.struct_mono_defs[idx];
+            return Type::StructMono {
+                base: def.base,
+                args: def.args.clone(),
+                fields: def.fields.clone(),
+            };
+        }
+        let (template_fields, const_params) = match self.structs.get(&base) {
+            Some(d) => (d.fields.clone(), d.const_params.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let cmap: HashMap<Sym, u32> = const_params
+            .iter()
+            .cloned()
+            .zip(vals.iter().cloned())
+            .collect();
+        let fields: Vec<(Sym, Type)> = template_fields
+            .iter()
+            .map(|(n, t)| (*n, t.substitute_consts(&cmap)))
+            .collect();
+        let pascal_name = format!(
+            "T{}__c{}",
+            self.interner.resolve(base),
+            vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_")
+        );
+        let idx = self.struct_mono_defs.len();
+        self.struct_mono_defs.push(StructMonoDef {
+            pascal_name,
+            base,
+            args: vals.clone(),
+            fields: fields.clone(),
+        });
+        self.struct_mono_map.insert(key, idx);
+        Type::StructMono { base, args: vals, fields }
+    }
+
+    fn eval_const_len(&self, expr: &Expr) -> Option<u32> {
+        match expr {
+            Expr::Int { value, .. } => u32::try_from(*value).ok(),
+            _ => None,
+        }
+    }
+
+    fn satisfies_constraint(&self, ty: &Type, constraint: Option<Sym>) -> bool {
+        let Some(csym) = constraint else {
+            return true;
+        };
+        match self.interner.resolve(csym) {
+            "Any" => true,
+            "Numeric" => ty.is_numeric(),
+            "Integer" => ty.is_int(),
+            "SignedInt" => ty.is_signed_int(),
+            "UnsignedInt" => ty.is_unsigned_int(),
+            "Float" => ty.is_float(),
+            _ => {
+                if let Type::Struct(ssym) = ty {
+                    self.structs
+                        .get(ssym)
+                        .map(|s| s.ifaces.contains(&csym))
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn check_func_body(
+        &mut self,
+        fid: FuncId,
+        body: &Block,
+        mono_args: Option<Vec<Type>>,
+    ) {
+        let sig = self.func_sigs[fid].clone();
+        let saved_fn = self.current_fn.clone();
+        let saved_ret = self.current_ret.clone();
+        let saved_struct = self.current_struct;
+        let saved_mut = self.current_mutating;
+        let saved_rt = self.current_is_realtime;
+        let saved_genv = self.current_generic_env.clone();
+        let saved_subst = self.current_type_subst.clone();
+        let saved_cparams = self.current_const_params.clone();
+        let saved_csubst = self.current_const_subst.clone();
+
+        self.current_generic_env.clear();
+        self.current_type_subst.clear();
+        self.current_const_subst.clear();
+        self.current_const_params = sig.const_generics.iter().map(|(n, _)| *n).collect();
+        let key = if let Some(ref args) = mono_args {
+            for (gname, concrete) in sig.gen_order.iter().zip(args.iter()) {
+                match concrete {
+                    Type::ConstValue(v) => {
+                        self.current_const_subst.insert(*gname, *v);
+                    }
+                    other => {
+                        self.current_type_subst.insert(*gname, other.clone());
+                    }
+                }
+            }
+            FnKey::Mono(fid, args.clone())
+        } else {
+            for &(gname, gcon) in &sig.generics {
+                self.current_generic_env.insert(gname, gcon);
+            }
+            FnKey::Free(fid)
+        };
+
+        let ret_ty = sig
+            .ret
+            .substitute(&self.current_type_subst)
+            .substitute_consts(&self.current_const_subst);
+        self.current_fn = Some(key.clone());
+        self.current_ret = ret_ty.clone();
+        self.current_struct = None;
+        self.current_mutating = false;
+        self.current_is_realtime = sig.is_realtime;
+
+        if ret_ty == Type::String {
+            self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+        }
+
+        let mut scope = HashMap::new();
+        let mut seen_lower: HashSet<String> = HashSet::new();
+        for (p_name, p_pass, p_ty) in &sig.params {
+            let pt = p_ty
+                .substitute(&self.current_type_subst)
+                .substitute_consts(&self.current_const_subst);
+            if pt == Type::String {
+                self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+            }
+            let s = self.interner.resolve(*p_name);
+            let lower = s.to_ascii_lowercase();
+            if mono_args.is_none() && !seen_lower.insert(lower) {
+                self.error(
+                    "E0415",
+                    format!("parameter '{s}' collides case-insensitively"),
+                    sig.span,
+                );
+            }
+            scope.insert(
+                *p_name,
+                VarInfo {
+                    borrow_origin: None,
+                            match_origin: None,
+                    decl_id: 0,
+                    ty: pt,
+                    mutable: *p_pass == Passing::InOut,
+                    is_loop_var: false,
+                    initialized: true,
+                },
+            );
+        }
+
+        let mut scopes = vec![scope];
+        let borrow_saved = self.borrow_enter(body);
+        let always_returns = self.check_block(body, &mut scopes);
+        self.borrow_exit(borrow_saved);
+
+        if mono_args.is_none() && ret_ty != Type::Unit && ret_ty != Type::Error && !always_returns {
+            self.error(
+                "E0424",
+                format!(
+                    "not all control paths return a value in function '{}'",
+                    self.interner.resolve(sig.name)
+                ),
+                sig.span,
+            );
+        }
+
+        self.current_fn = saved_fn;
+        self.current_ret = saved_ret;
+        self.current_struct = saved_struct;
+        self.current_mutating = saved_mut;
+        self.current_is_realtime = saved_rt;
+        self.current_generic_env = saved_genv;
+        self.current_type_subst = saved_subst;
+        self.current_const_params = saved_cparams;
+        self.current_const_subst = saved_csubst;
+    }
+
+    fn check_method(&mut self, struct_sym: Sym, m: &MethodDecl, body: &Block) {
+        let sig = match self
+            .structs
+            .get(&struct_sym)
+            .and_then(|s| s.methods.get(&m.func.name))
+            .cloned()
+        {
+            Some(s) => s,
+            None => return,
+        };
+        let key = FnKey::Method(struct_sym, m.func.name);
+        self.check_method_impl(
+            struct_sym,
+            m,
+            body,
+            key,
+            sig.params.clone(),
+            sig.ret.clone(),
+            HashMap::new(),
+        );
+    }
+
+    fn check_method_impl(
+        &mut self,
+        struct_sym: Sym,
+        m: &MethodDecl,
+        body: &Block,
+        key: FnKey,
+        params: Vec<(Sym, Passing, Type)>,
+        ret: Type,
+        const_subst: HashMap<Sym, u32>,
+    ) {
+        let is_realtime = self
+            .structs
+            .get(&struct_sym)
+            .and_then(|s| s.methods.get(&m.func.name))
+            .map(|s| s.is_realtime)
+            .unwrap_or(false);
+        let saved_fn = self.current_fn.clone();
+        let saved_ret = self.current_ret.clone();
+        let saved_struct = self.current_struct;
+        let saved_mut = self.current_mutating;
+        let saved_rt = self.current_is_realtime;
+        let saved_cparams = self.current_const_params.clone();
+        let saved_csubst = self.current_const_subst.clone();
+
+        self.current_const_params = self
+            .structs
+            .get(&struct_sym)
+            .map(|d| d.const_params.clone())
+            .unwrap_or_default();
+        self.current_const_subst = const_subst;
+        self.current_fn = Some(key);
+        self.current_ret = ret.clone();
+        self.current_struct = Some(struct_sym);
+        self.current_mutating = m.is_mutating;
+        self.current_is_realtime = is_realtime;
+        self.apply_pas_effect(&m.func.attrs, is_realtime, m.func.span);
+
+        if ret == Type::String {
+            self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+        }
+
+        let mut scope = HashMap::new();
+        for (p_name, p_pass, p_ty) in &params {
+            if *p_ty == Type::String {
+                self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+            }
+            scope.insert(
+                *p_name,
+                VarInfo {
+                    borrow_origin: None,
+                            match_origin: None,
+                    decl_id: 0,
+                    ty: p_ty.clone(),
+                    mutable: *p_pass == Passing::InOut,
+                    is_loop_var: false,
+                    initialized: true,
+                },
+            );
+        }
+
+        let mut scopes = vec![scope];
+        let borrow_saved = self.borrow_enter(body);
+        let always_returns = self.check_block(body, &mut scopes);
+        self.borrow_exit(borrow_saved);
+
+        if ret != Type::Unit && ret != Type::Error && !always_returns {
+            self.error(
+                "E0424",
+                format!(
+                    "not all control paths return a value in method '{}'",
+                    self.interner.resolve(m.func.name)
+                ),
+                m.span,
+            );
+        }
+
+        self.current_fn = saved_fn;
+        self.current_ret = saved_ret;
+        self.current_struct = saved_struct;
+        self.current_mutating = saved_mut;
+        self.current_is_realtime = saved_rt;
+        self.current_const_params = saved_cparams;
+        self.current_const_subst = saved_csubst;
+    }
+
+    /// Monomorphize a const-generic struct method for one const-argument
+    /// tuple: substitute the template signature, register the instance, and
+    /// check its body once (cached). Returns the substituted (params, ret).
+    fn instantiate_mono_method(
+        &mut self,
+        base: Sym,
+        method: Sym,
+        cargs: Vec<u32>,
+    ) -> (Vec<(Sym, Passing, Type)>, Type) {
+        let mapkey = (base, method, cargs.clone());
+        if let Some(&idx) = self.mono_method_map.get(&mapkey) {
+            let inst = &self.mono_method_instances[idx];
+            return (inst.params.clone(), inst.ret.clone());
+        }
+        let tmpl = match self
+            .structs
+            .get(&base)
+            .and_then(|s| s.methods.get(&method))
+            .cloned()
+        {
+            Some(t) => t,
+            None => return (Vec::new(), Type::Error),
+        };
+        let const_params = self
+            .structs
+            .get(&base)
+            .map(|d| d.const_params.clone())
+            .unwrap_or_default();
+        let cmap: HashMap<Sym, u32> = const_params
+            .iter()
+            .cloned()
+            .zip(cargs.iter().cloned())
+            .collect();
+        let iparams: Vec<(Sym, Passing, Type)> = tmpl
+            .params
+            .iter()
+            .map(|(n, p, t)| (*n, *p, t.substitute_consts(&cmap)))
+            .collect();
+        let iret = tmpl.ret.substitute_consts(&cmap);
+        // Guarantee the mono record definition exists for this tuple.
+        self.instantiate_struct_mono(base, cargs.clone());
+        let pascal_type = format!(
+            "T{}__c{}",
+            self.interner.resolve(base),
+            cargs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_")
+        );
+        let key = FnKey::MonoMethod { base, method, args: cargs.clone() };
+        let idx = self.mono_method_instances.len();
+        self.mono_method_instances.push(MonoMethodInstance {
+            base,
+            method,
+            const_args: cargs.clone(),
+            pascal_type,
+            params: iparams.clone(),
+            ret: iret.clone(),
+            is_mutating: tmpl.is_mutating,
+            is_realtime: tmpl.is_realtime,
+            is_inline: tmpl.is_inline,
+        });
+        self.mono_method_map.insert(mapkey, idx);
+        if let Some(&sp) = self.fn_spans.get(&FnKey::Method(base, method)) {
+            self.fn_spans.insert(key.clone(), sp);
+        }
+        if tmpl.is_realtime {
+            self.rt_funcs.insert(key.clone());
+        }
+        if let Some(m) = self.method_decls.get(&(base, method)).cloned() {
+            if let Some(body) = &m.func.body {
+                let body = body.clone();
+                self.check_method_impl(base, &m, &body, key, iparams.clone(), iret.clone(), cmap);
+            }
+        }
+        (iparams, iret)
+    }
+
+    fn check_block(&mut self, blk: &Block, scopes: &mut Vec<HashMap<Sym, VarInfo>>) -> bool {
+        scopes.push(HashMap::new());
+        self.defer_block_ends.push(blk.span.hi);
+        let mut returns = false;
+        for stmt in &blk.stmts {
+            if self.check_stmt(stmt, scopes) {
+                returns = true;
+            }
+        }
+        self.defer_block_ends.pop();
+        self.check_dyn_scope_exit(blk.span, scopes);
+        scopes.pop();
+        returns
+    }
+
+    fn lookup_var<'b>(
+        &self,
+        name: Sym,
+        scopes: &'b [HashMap<Sym, VarInfo>],
+    ) -> Option<&'b VarInfo> {
+        for sc in scopes.iter().rev() {
+            if let Some(info) = sc.get(&name) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    fn lookup_var_mut<'b>(
+        &self,
+        name: Sym,
+        scopes: &'b mut [HashMap<Sym, VarInfo>],
+    ) -> Option<&'b mut VarInfo> {
+        for sc in scopes.iter_mut().rev() {
+            if let Some(info) = sc.get_mut(&name) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    fn lookup_self_field(&self, name: Sym) -> Option<Type> {
+        let st = self.current_struct?;
+        let def = self.structs.get(&st)?;
+        def.fields
+            .iter()
+            .find(|(fn_, _)| *fn_ == name)
+            .map(|(_, t)| t.substitute_consts(&self.current_const_subst))
+    }
+
+    // --- Borrow / span-invalidation analysis (Stage 1, E0445) ---
+    // A Span<T> (or String.c_str() Ptr) borrows its backing store ([T], String,
+    // Arena). Mutating that backing store while the borrow is still live is a
+    // static error (E0445) instead of UB. Liveness = until the borrow's last
+    // textual use in the enclosing function (plus loop-carried uses).
+
+    fn next_decl_id(&mut self) -> u32 {
+        self.decl_counter += 1;
+        self.decl_counter
+    }
+
+    fn borrow_enter(
+        &mut self,
+        blk: &Block,
+    ) -> (HashMap<Sym, u32>, HashMap<Sym, Vec<(u32, u32)>>) {
+        let saved = (
+            std::mem::take(&mut self.borrow_last_use),
+            std::mem::take(&mut self.borrow_loop_uses),
+        );
+        self.prescan_block(blk);
+        saved
+    }
+
+    fn borrow_exit(
+        &mut self,
+        saved: (HashMap<Sym, u32>, HashMap<Sym, Vec<(u32, u32)>>),
+    ) {
+        self.borrow_last_use = saved.0;
+        self.borrow_loop_uses = saved.1;
+    }
+
+    fn prescan_block(&mut self, blk: &Block) {
+        for stmt in &blk.stmts {
+            self.prescan_stmt(stmt);
+        }
+    }
+
+    fn prescan_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::While { body, .. } | Stmt::For { body, .. } => {
+                let mut uses: HashSet<Sym> = HashSet::new();
+                let mut found: Vec<(Sym, u32)> = Vec::new();
+                collect_ident_uses_block(body, &mut found);
+                for (sym, _) in &found {
+                    uses.insert(*sym);
+                }
+                for sym in uses {
+                    self.borrow_loop_uses
+                        .entry(sym)
+                        .or_default()
+                        .push((body.span.lo, body.span.hi));
+                }
+                self.prescan_block(body);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.prescan_expr(cond);
+                self.prescan_block(then_blk);
+                if let Some(eb) = else_blk {
+                    self.prescan_stmt(eb);
+                }
+            }
+            Stmt::Let { init, .. } | Stmt::Var { init, .. } => {
+                if let Some(e) = init {
+                    self.prescan_expr(e);
+                }
+            }
+            Stmt::Assign { lhs, rhs, .. } => {
+                self.prescan_expr(lhs);
+                self.prescan_expr(rhs);
+            }
+            Stmt::Expr { expr, .. } => self.prescan_expr(expr),
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                self.prescan_expr(scrutinee);
+                for arm in arms {
+                    self.prescan_block(&arm.body);
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.prescan_expr(e);
+                }
+            }
+            Stmt::Block(b) | Stmt::Unsafe { body: b, .. } => self.prescan_block(b),
+            Stmt::Defer { expr, .. } => self.prescan_expr(expr),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pas { .. } | Stmt::Error(_) => {}
+        }
+    }
+
+    fn prescan_expr(&mut self, expr: &Expr) {
+        let mut found: Vec<(Sym, u32)> = Vec::new();
+        collect_ident_uses_expr(expr, &mut found);
+        for (sym, lo) in found {
+            let e = self.borrow_last_use.entry(sym).or_insert(0);
+            if lo > *e {
+                *e = lo;
+            }
+        }
+    }
+
+    /// Root variable (and its decl id; 0 = global/self-field) of an lvalue chain.
+    fn root_and_decl(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32)> {
+        match expr {
+            Expr::Ident { name, .. } => {
+                if let Some(info) = self.lookup_var(*name, scopes) {
+                    Some((*name, info.decl_id))
+                } else {
+                    // global var/const or bare self field inside a method
+                    Some((*name, 0))
+                }
+            }
+            Expr::Member { base, .. } | Expr::Index { base, .. } => {
+                self.root_and_decl(base, scopes)
+            }
+            Expr::Cast { expr, .. } => self.root_and_decl(expr, scopes),
+            Expr::Unary {
+                op: UnOp::Addr,
+                operand,
+                ..
+            } => self.root_and_decl(operand, scopes),
+            _ => None,
+        }
+    }
+
+    /// Backing store borrowed by the value of `expr`, if it is a span/pointer
+    /// derived from a tracked backing store.
+    fn expr_borrow_origin(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32)> {
+        match expr {
+            Expr::Ident { name, .. } => self
+                .lookup_var(*name, scopes)
+                .and_then(|info| info.borrow_origin),
+            Expr::Index { base, index, .. } => {
+                if matches!(index.as_ref(), Expr::Range { .. }) {
+                    self.expr_borrow_origin(base, scopes)
+                } else {
+                    None
+                }
+            }
+            Expr::Cast { expr, .. } => self.expr_borrow_origin(expr, scopes),
+            Expr::Call { callee, .. } => {
+                if let Expr::Member { base, name, .. } = callee.as_ref() {
+                    match self.interner.resolve(*name) {
+                        "span" | "bytes" | "c_str" | "alloc" => {
+                            self.root_and_decl(base, scopes)
+                        }
+                        "ptr" => self.expr_borrow_origin(base, scopes),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn borrow_is_live(&self, sym: &Sym, span: Span) -> bool {
+        let last_use = self.borrow_last_use.get(sym).copied().unwrap_or(0);
+        let in_loop_use = self
+            .borrow_loop_uses
+            .get(sym)
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .any(|(lo, hi)| span.lo >= *lo && span.lo <= *hi)
+            })
+            .unwrap_or(false);
+        if self.defer_depth > 0 {
+            // defer runs at enclosing-block exit: a borrow used only
+            // inside that block is dead by then; a loop-carried use
+            // in the same iteration still dangles on the next pass.
+            let block_end = self.defer_block_ends.last().copied().unwrap_or(u32::MAX);
+            in_loop_use || last_use > block_end
+        } else {
+            span.lo < last_use || in_loop_use
+        }
+    }
+
+    /// Is `root` a global variable/const (not a local, not a self field)?
+    fn is_global_root(
+        &self,
+        root: Sym,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> bool {
+        self.lookup_var(root, scopes).is_none()
+            && self.lookup_self_field(root).is_none()
+            && self.global_types.contains_key(&root)
+    }
+
+    fn note_global_mut(&mut self, root: Sym) {
+        if let Some(k) = self.current_fn.clone() {
+            self.fn_direct_global_muts.entry(k).or_default().insert(root);
+        }
+    }
+
+    fn note_receiver_mut(&mut self, base: &Expr, scopes: &[HashMap<Sym, VarInfo>]) {
+        if let Some((root, decl)) = self.root_and_decl(base, scopes) {
+            if decl == 0 && self.is_global_root(root, scopes) {
+                self.note_global_mut(root);
+            }
+        }
+    }
+
+    fn live_global_borrows(
+        &self,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Vec<(Sym, Sym)> {
+        let mut out = Vec::new();
+        for sc in scopes.iter() {
+            for (sym, info) in sc.iter() {
+                if let Some((root, decl)) = info.borrow_origin {
+                    if decl == 0
+                        && self.is_global_root(root, scopes)
+                        && self.borrow_is_live(sym, span)
+                    {
+                        out.push((root, *sym));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Record a call for cross-function borrow verification, then add the
+    /// callee edge. Live global borrows are snapshotted in caller context.
+    fn note_call(&mut self, callee: FnKey, span: Span, scopes: &[HashMap<Sym, VarInfo>]) {
+        self.add_callee(callee.clone());
+        let live = self.live_global_borrows(span, scopes);
+        if !live.is_empty() {
+            self.borrow_call_sites.push(BorrowCallSite {
+                callee: Some(callee),
+                span,
+                live,
+            });
+        }
+    }
+
+    fn note_unknown_call(&mut self, span: Span, scopes: &[HashMap<Sym, VarInfo>]) {
+        let live = self.live_global_borrows(span, scopes);
+        if !live.is_empty() {
+            self.borrow_call_sites.push(BorrowCallSite {
+                callee: None,
+                span,
+                live,
+            });
+        }
+    }
+
+    /// Error E0448 if mutating the match scrutinee at `span` would change
+    /// a still-live zero-copy `let` binding's observed payload.
+    fn check_match_mutation(
+        &mut self,
+        backing: Option<(Sym, u32)>,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let Some((root, decl)) = backing else { return };
+        let mut live_name: Option<Sym> = None;
+        for sc in scopes.iter() {
+            for (sym, info) in sc.iter() {
+                if info.match_origin != Some((root, decl)) {
+                    continue;
+                }
+                if self.borrow_is_live(sym, span) {
+                    live_name = Some(*sym);
+                    break;
+                }
+            }
+            if live_name.is_some() {
+                break;
+            }
+        }
+        if let Some(sym) = live_name {
+            self.error(
+                "E0448",
+                format!(
+                    "mutating match scrutinee '{}' while its zero-copy binding '{}' is still live",
+                    self.interner.resolve(root),
+                    self.interner.resolve(sym)
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Error E0450 if an @realtime `@pas` block contains a forbidden
+    /// Pascal token (heap allocation, blocking lock/sleep, console IO).
+    /// Token-based scan of the raw block text; renaming a local to avoid
+    /// a token is the intended workaround for false positives.
+    fn check_pas_realtime_tokens(&mut self, code: &Sym, span: Span) {
+        const FORBIDDEN: &[&str] = &[
+            "getmem",
+            "allocmem",
+            "reallocmem",
+            "freemem",
+            "writeln",
+            "readln",
+            "sleep",
+            "entercriticalsection",
+            "leavecriticalsection",
+            "synchronize",
+            "waitfor",
+            "halt",
+        ];
+        let text = self.interner.resolve(*code).to_ascii_lowercase();
+        for tok in text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+        {
+            if FORBIDDEN.contains(&tok) {
+                self.error(
+                    "E0450",
+                    format!(
+                        "@pas block in @realtime function contains forbidden token '{tok}' (allocation, blocking, or IO inside @pas is not realtime-safe)"
+                    ),
+                    span,
+                );
+                return;
+            }
+        }
+    }
+
+    /// Error E0445 if mutating `backing` at `span` would dangle a live borrow.
+    fn check_borrow_mutation(
+        &mut self,
+        backing: Option<(Sym, u32)>,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let Some((root, decl)) = backing else { return };
+        if decl == 0 && self.is_global_root(root, scopes) {
+            self.note_global_mut(root);
+        }
+        let mut live_name: Option<Sym> = None;
+        for sc in scopes.iter() {
+            for (sym, info) in sc.iter() {
+                if info.borrow_origin != Some((root, decl)) {
+                    continue;
+                }
+                let live = self.borrow_is_live(sym, span);
+                if live {
+                    live_name = Some(*sym);
+                    break;
+                }
+            }
+            if live_name.is_some() {
+                break;
+            }
+        }
+        if let Some(sym) = live_name {
+            self.error(
+                "E0445",
+                format!(
+                    "mutating '{}' while its borrowed span/pointer '{}' is still live (span invalidation)",
+                    self.interner.resolve(root),
+                    self.interner.resolve(sym)
+                ),
+                span,
+            );
+        }
+    }
+
+    // --- inout aliasing analysis (Stage 2, E0446) ---
+    // Within a single call site, two `inout` arguments (or a `const` and an
+    // `inout` argument, or a mutating method's receiver and an `inout`
+    // argument) must not refer to overlapping locations. Locations are
+    // compared by root variable + field path; indexing is a wildcard
+    // segment (conservative: arr[i] may overlap arr[j]).
+
+    fn lvalue_path(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32, Vec<Option<Sym>>)> {
+        match expr {
+            Expr::Ident { name, .. } => {
+                let decl = self
+                    .lookup_var(*name, scopes)
+                    .map(|info| info.decl_id)
+                    .unwrap_or(0);
+                Some((*name, decl, Vec::new()))
+            }
+            Expr::Member { base, name, .. } => {
+                let (root, decl, mut path) = self.lvalue_path(base, scopes)?;
+                path.push(Some(*name));
+                Some((root, decl, path))
+            }
+            Expr::Index { base, .. } => {
+                let (root, decl, mut path) = self.lvalue_path(base, scopes)?;
+                path.push(None);
+                Some((root, decl, path))
+            }
+            Expr::Cast { expr, .. } => self.lvalue_path(expr, scopes),
+            Expr::Unary {
+                op: UnOp::Addr,
+                operand,
+                ..
+            } => self.lvalue_path(operand, scopes),
+            _ => None,
+        }
+    }
+
+    fn paths_overlap(
+        a: &(Sym, u32, Vec<Option<Sym>>),
+        b: &(Sym, u32, Vec<Option<Sym>>),
+    ) -> bool {
+        if a.0 != b.0 || a.1 != b.1 {
+            return false;
+        }
+        for (sa, sb) in a.2.iter().zip(b.2.iter()) {
+            match (sa, sb) {
+                (Some(fa), Some(fb)) if fa == fb => continue,
+                (Some(_), Some(_)) => return false,
+                _ => return true, // index wildcard segment
+            }
+        }
+        true // one path is a prefix of the other
+    }
+
+    fn check_inout_aliasing(
+        &mut self,
+        params: &[(Sym, Passing, Type)],
+        args: &[Arg],
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        if args.len() != params.len() {
+            return;
+        }
+        let mut inouts: Vec<(Sym, u32, Vec<Option<Sym>>)> = Vec::new();
+        let mut consts: Vec<(Sym, u32, Vec<Option<Sym>>)> = Vec::new();
+        for (arg, (_, passing, _)) in args.iter().zip(params.iter()) {
+            match passing {
+                Passing::InOut => {
+                    if let Some(p) = self.lvalue_path(&arg.value, scopes) {
+                        inouts.push(p);
+                    }
+                }
+                Passing::Const => {
+                    if let Some(p) = self.lvalue_path(&arg.value, scopes) {
+                        consts.push(p);
+                    }
+                }
+                Passing::Value => {}
+            }
+        }
+        for i in 0..inouts.len() {
+            for j in (i + 1)..inouts.len() {
+                if Self::paths_overlap(&inouts[i], &inouts[j]) {
+                    self.error(
+                        "E0446",
+                        format!(
+                            "aliased inout arguments: '{}' passed to two inout parameters in one call",
+                            self.interner.resolve(inouts[j].0)
+                        ),
+                        args[j].span,
+                    );
+                    return;
+                }
+            }
+        }
+        for c in &consts {
+            for io in &inouts {
+                if Self::paths_overlap(c, io) {
+                    self.error(
+                        "E0446",
+                        format!(
+                            "aliased const/inout arguments: '{}' passed as both const and inout in one call",
+                            self.interner.resolve(io.0)
+                        ),
+                        args[0].span,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    // --- Evaluation-order analysis (Stage 5c, E0449) ---
+    // Pawift does not specify evaluation order inside one expression, so
+    // an expression containing two or more *independent* effectful calls
+    // (neither sequenced after the other by data dependence) is rejected.
+    // A chain like f(g(x)) is fine: g's result sequences f after g.
+
+    fn is_effectful_call(
+        &self,
+        callee: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> bool {
+        match callee {
+            Expr::Ident { name, .. } => {
+                match self.interner.resolve(*name) {
+                    "some" | "ok" | "err" | "min" | "max" | "clamp" | "bitcast"
+                    | "idiv" | "thread_id" | "null_ptr" | "span_from_raw" => false,
+                    "print" | "println" | "rt_trap" | "enable_ftz_daz" => true,
+                    _ => {
+                        if self.structs.contains_key(name) {
+                            false // struct constructor
+                        } else if self.func_by_name.contains_key(name) {
+                            true // user function: conservatively effectful
+                        } else if let Some(info) = self.lookup_var(*name, scopes) {
+                            matches!(info.ty, Type::FuncPtr { .. })
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+            Expr::Member { base, name, .. } => {
+                // Unit-qualified call (str.trim(...), sync.atomic_*(...)):
+                // effectful iff it does IO or takes an inout parameter.
+                if let Expr::Ident { name: uname, .. } = base.as_ref() {
+                    let unit_str = self.interner.resolve(*uname);
+                    if let Some(imp) = self.ctx.imports.get(unit_str) {
+                        if let Some(ifunc) = imp.pub_funcs.get(name) {
+                            let has_io = ifunc.effects.0 & EffectSet::IO.0 != 0;
+                            let has_inout = ifunc
+                                .params
+                                .iter()
+                                .any(|(_, p, _)| *p == Passing::InOut);
+                            return has_io || has_inout;
+                        }
+                    }
+                }
+                !matches!(
+                    self.interner.resolve(*name),
+                    "span" | "bytes" | "c_str" | "ptr" | "is_null" | "clone"
+                        | "remaining" | "read" | "add"
+                )
+            }
+            _ => true,
+        }
+    }
+
+    fn independent_effects(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> usize {
+        match expr {
+            Expr::FnLit { .. } => 0,
+            Expr::Call { callee, args, .. } => {
+                let mut sum: usize = 0;
+                for a in args {
+                    sum += self.independent_effects(&a.value, scopes);
+                }
+                if let Expr::Member { base, .. } = callee.as_ref() {
+                    sum += self.independent_effects(base, scopes);
+                }
+                if self.is_effectful_call(callee, scopes) {
+                    if sum == 0 { 1 } else { sum }
+                } else {
+                    sum
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let l = self.independent_effects(lhs, scopes);
+                let r = self.independent_effects(rhs, scopes);
+                // &&, ||, ?? short-circuit: the left operand is sequenced
+                // before the right, so effects across them are ordered.
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Coalesce) {
+                    l.max(r)
+                } else {
+                    l + r
+                }
+            }
+            Expr::Unary { operand, .. } => self.independent_effects(operand, scopes),
+            Expr::Index { base, index, .. } => {
+                self.independent_effects(base, scopes)
+                    + self.independent_effects(index, scopes)
+            }
+            Expr::Member { base, .. } => self.independent_effects(base, scopes),
+            Expr::Range { start, end, .. } => {
+                self.independent_effects(start, scopes)
+                    + self.independent_effects(end, scopes)
+            }
+            Expr::ArrayLit { elems, .. } => elems
+                .iter()
+                .map(|e| self.independent_effects(e, scopes))
+                .sum(),
+            Expr::Cast { expr, .. } => self.independent_effects(expr, scopes),
+            Expr::Unwrap { operand, .. } => self.independent_effects(operand, scopes),
+            Expr::StrInterp { parts, .. } => parts
+                .iter()
+                .map(|p| match p {
+                    StrInterpPart::Expr { expr, .. } => {
+                        self.independent_effects(expr, scopes)
+                    }
+                    StrInterpPart::Lit(_) => 0,
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    fn check_eval_order(
+        &mut self,
+        exprs: &[&Expr],
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let total: usize = exprs
+            .iter()
+            .map(|e| self.independent_effects(e, scopes))
+            .sum();
+        if total >= 2 {
+            self.error(
+                "E0449",
+                "expression contains multiple independent effectful calls; evaluation order is unspecified — sequence them in separate statements",
+                span,
+            );
+        }
+    }
+
+    fn check_receiver_aliasing(
+        &mut self,
+        base: &Expr,
+        args: &[Arg],
+        params: &[(Sym, Passing, Type)],
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        if args.len() != params.len() {
+            return;
+        }
+        let backing = self.root_and_decl(base, scopes);
+        self.check_match_mutation(backing, span, scopes);
+        let Some(recv) = self.lvalue_path(base, scopes) else {
+            return;
+        };
+        for (arg, (_, passing, _)) in args.iter().zip(params.iter()) {
+            if *passing != Passing::InOut {
+                continue;
+            }
+            if let Some(p) = self.lvalue_path(&arg.value, scopes) {
+                if Self::paths_overlap(&recv, &p) {
+                    self.error(
+                        "E0446",
+                        format!(
+                            "aliased mutating receiver and inout argument: '{}' used as both receiver and inout argument",
+                            self.interner.resolve(p.0)
+                        ),
+                        span,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Backing store of a `dyn I` value: `&x as dyn I` (root decl of `x`),
+    /// or a copy of another tracked dyn local.
+    fn dyn_origin(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32)> {
+        match expr {
+            Expr::Cast { expr, .. } => self.dyn_origin(expr, scopes),
+            Expr::Unary {
+                op: UnOp::Addr,
+                operand,
+                ..
+            } => self.root_and_decl(operand, scopes),
+            Expr::Ident { name, .. } => self
+                .lookup_var(*name, scopes)
+                .and_then(|info| info.borrow_origin),
+            _ => None,
+        }
+    }
+
+    fn decl_origin(
+        &self,
+        ty: &Type,
+        init: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32)> {
+        if matches!(ty, Type::DynInterface(_)) {
+            self.dyn_origin(init, scopes)
+        } else {
+            self.expr_borrow_origin(init, scopes)
+        }
+    }
+
+    /// Error E0447 if leaving the innermost scope kills the backing store
+    /// of a dyn variable declared in an outer scope.
+    fn check_dyn_scope_exit(
+        &mut self,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let Some(frame) = scopes.last() else { return };
+        let frame_decls: HashSet<u32> = frame
+            .values()
+            .map(|info| info.decl_id)
+            .filter(|d| *d > 0)
+            .collect();
+        if frame_decls.is_empty() || scopes.len() < 2 {
+            return;
+        }
+        for sc in &scopes[..scopes.len() - 1] {
+            for (sym, info) in sc.iter() {
+                if !matches!(info.ty, Type::DynInterface(_)) {
+                    continue;
+                }
+                if let Some((root, decl)) = info.borrow_origin {
+                    if frame_decls.contains(&decl) {
+                        self.error(
+                            "E0447",
+                            format!(
+                                "dyn interface '{}' outlives its backing value '{}' (backing scope ends here)",
+                                self.interner.resolve(*sym),
+                                self.interner.resolve(root)
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Error E0418 if a c_str-derived pointer value escapes into a
+    /// non-local position (struct construction, return, array literal,
+    /// field assignment). Span values are already type-banned there.
+    fn check_borrow_escape(
+        &mut self,
+        expr: &Expr,
+        value_ty: &Type,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        if !matches!(value_ty, Type::Ptr(_) | Type::MutPtr(_)) {
+            return;
+        }
+        if self.expr_borrow_origin(expr, scopes).is_some() {
+            self.error(
+                "E0418",
+                "borrowed pointer (e.g. from String.c_str()) cannot escape into a field, return value, or array element",
+                span,
+            );
+        }
+    }
+
+    fn check_local_collision(
+        &mut self,
+        name: Sym,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let s = self.interner.resolve(name);
+        let lower = s.to_ascii_lowercase();
+        if let Some(top) = scopes.last() {
+            for &existing in top.keys() {
+                if self.interner.resolve(existing).to_ascii_lowercase() == lower {
+                    self.error(
+                        "E0415",
+                        format!("local '{s}' collides case-insensitively in same scope"),
+                        span,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    fn check_copy_size(&mut self, ty: &Type, code: &'static str, span: Span) {
+        if matches!(ty, Type::DynArray(_)) {
+            self.error(
+                code,
+                format!("dynamic array '{ty}' cannot be implicitly copied; use clone(), const, inout, or span()"),
+                span,
+            );
+            return;
+        }
+        if let Some(sz) = ty.size_of(&self.structs, &self.enums) {
+            if sz > 64 {
+                self.error(
+                    code,
+                    format!(
+                        "'{ty}' is {sz} bytes (> 64). Pass as 'const' or 'inout', or use copy()."
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn is_rvo_constructor(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::ArrayLit { .. } | Expr::Call { .. })
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<HashMap<Sym, VarInfo>>) -> bool {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                init,
+                span,
+            } => {
+                self.check_local_collision(*name, *span, scopes);
+                let resolved_ty = match (ty, init) {
+                    (Some(te), Some(init_e)) => {
+                        let t = self.resolve_type(te);
+                        self.check_expr(init_e, &t, scopes);
+                        if !self.is_rvo_constructor(init_e) {
+                            self.check_copy_size(&t, "E0404", *span);
+                        }
+                        t
+                    }
+                    (Some(te), None) => self.resolve_type(te),
+                    (None, Some(init_e)) => {
+                        let t = self.infer_expr(init_e, scopes);
+                        if matches!(t, Type::IntLiteral | Type::FloatLiteral) {
+                            self.error(
+                                "E0416",
+                                "type annotation required: literal has no intrinsic width",
+                                *span,
+                            );
+                            Type::Error
+                        } else {
+                            if !self.is_rvo_constructor(init_e) {
+                                self.check_copy_size(&t, "E0404", *span);
+                            }
+                            t
+                        }
+                    }
+                    (None, None) => {
+                        self.error("E0416", "let binding requires type annotation", *span);
+                        Type::Error
+                    }
+                };
+                if matches!(resolved_ty, Type::String) {
+                    self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                }
+                if matches!(resolved_ty, Type::DynArray(_)) {
+                    self.add_effect(EffectSet::ALLOC);
+                }
+                if let Some(ref fn_key) = self.current_fn {
+                    self.local_types
+                        .insert((fn_key.clone(), *name), resolved_ty.clone());
+                }
+                self.local_decl_types
+                    .insert((span.lo, span.hi), resolved_ty.clone());
+                if let Some(init_e) = init {
+                    self.check_eval_order(&[init_e], *span, scopes);
+                }
+                let borrow_origin =
+                    init.as_ref().and_then(|e| self.decl_origin(&resolved_ty, e, scopes));
+                scopes.last_mut().unwrap().insert(
+                    *name,
+                    VarInfo {
+                        borrow_origin,
+                        match_origin: None,
+                        decl_id: self.next_decl_id(),
+                        ty: resolved_ty.clone(),
+                        mutable: false,
+                        is_loop_var: false,
+                        initialized: init.is_some(),
+                    },
+                );
+                false
+            }
+            Stmt::Var {
+                name,
+                ty,
+                init,
+                span,
+            } => {
+                self.check_local_collision(*name, *span, scopes);
+                let resolved_ty = self.resolve_type(ty);
+                if resolved_ty == Type::String {
+                    self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                }
+                if matches!(resolved_ty, Type::DynArray(_)) {
+                    self.add_effect(EffectSet::ALLOC);
+                }
+                if let Some(init_e) = init {
+                    self.check_expr(init_e, &resolved_ty, scopes);
+                    if !self.is_rvo_constructor(init_e) {
+                        self.check_copy_size(&resolved_ty, "E0404", *span);
+                    }
+                }
+                if let Some(ref fn_key) = self.current_fn {
+                    self.local_types
+                        .insert((fn_key.clone(), *name), resolved_ty.clone());
+                }
+                self.local_decl_types
+                    .insert((span.lo, span.hi), resolved_ty.clone());
+                let is_dyn_arr = matches!(resolved_ty, Type::DynArray(_));
+                if let Some(init_e) = init {
+                    self.check_eval_order(&[init_e], *span, scopes);
+                }
+                let borrow_origin =
+                    init.as_ref().and_then(|e| self.decl_origin(&resolved_ty, e, scopes));
+                scopes.last_mut().unwrap().insert(
+                    *name,
+                    VarInfo {
+                        borrow_origin,
+                        match_origin: None,
+                        decl_id: self.next_decl_id(),
+                        ty: resolved_ty,
+                        mutable: true,
+                        is_loop_var: false,
+                        initialized: init.is_some() || is_dyn_arr,
+                    },
+                );
+                false
+            }
+            Stmt::Assign { lhs, op, rhs, span } => {
+                let lhs_ty = self.check_lhs(lhs, *op == AssignOp::Assign, scopes);
+                let rhs_ty = self.check_expr(rhs, &lhs_ty, scopes);
+                self.check_eval_order(&[lhs, rhs], *span, scopes);
+                if !self.is_rvo_constructor(rhs) {
+                    self.check_copy_size(&lhs_ty, "E0404", *span);
+                }
+                // Reassigning a String/[T]/Arena backing store dangles live borrows.
+                if matches!(lhs_ty, Type::String | Type::DynArray(_) | Type::Arena) {
+                    let backing = self.root_and_decl(lhs, scopes);
+                    self.check_borrow_mutation(backing, *span, scopes);
+                }
+                // Writing through the scrutinee path changes live match bindings.
+                {
+                    let backing = self.root_and_decl(lhs, scopes);
+                    self.check_match_mutation(backing, *span, scopes);
+                }
+                if let Some((root, decl)) = self.root_and_decl(lhs, scopes) {
+                    if decl == 0 && self.is_global_root(root, scopes) {
+                        self.note_global_mut(root);
+                    }
+                }
+                // Global mutation inside @realtime is untracked by the effect
+                // system: warn (not an error; DSP state in globals is common).
+                if self.current_is_realtime {
+                    if let Some((root, _)) = self.root_and_decl(lhs, scopes) {
+                        if self.lookup_var(root, scopes).is_none()
+                            && self.lookup_self_field(root).is_none()
+                            && self.global_mut.get(&root).copied().unwrap_or(false)
+                        {
+                            self.warning(
+                                "W0451",
+                                format!(
+                                    "assignment to global '{}' inside @realtime function (not tracked by the effect system; ensure single-threaded ownership)",
+                                    self.interner.resolve(root)
+                                ),
+                                *span,
+                            );
+                        }
+                    }
+                }
+                // Storing a borrowed pointer into a field/element escapes it.
+                if !matches!(lhs, Expr::Ident { .. }) {
+                    self.check_borrow_escape(rhs, &rhs_ty, *span, scopes);
+                }
+                if *op == AssignOp::Assign {
+                    if let Expr::Ident { name, .. } = lhs {
+                        let new_origin = self.decl_origin(&lhs_ty, rhs, scopes);
+                        if let Some(info) = self.lookup_var_mut(*name, scopes) {
+                            info.initialized = true;
+                            info.borrow_origin = new_origin;
+                        }
+                    }
+                }
+                false
+            }
+            Stmt::Expr { expr, span } => {
+                let t = self.infer_expr(expr, scopes);
+                self.check_eval_order(&[expr], *span, scopes);
+                if matches!(expr, Expr::Call { .. }) && t != Type::Unit && t != Type::Error {
+                    self.warning("W0430", "discarding non-void return value", *span);
+                }
+                false
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.check_expr(cond, &Type::Bool, scopes);
+                self.check_eval_order(&[cond], cond.span(), scopes);
+                let saved = scopes.clone();
+                let then_ret = self.check_block(then_blk, scopes);
+                let after_then = scopes.clone();
+                *scopes = saved;
+                let else_ret = if let Some(eb) = else_blk {
+                    self.check_stmt(eb, scopes)
+                } else {
+                    false
+                };
+                if !then_ret && !else_ret {
+                    for (sc, then_sc) in scopes.iter_mut().zip(after_then.iter()) {
+                        for (k, v) in sc.iter_mut() {
+                            if let Some(tv) = then_sc.get(k) {
+                                v.initialized = v.initialized && tv.initialized;
+                            }
+                        }
+                    }
+                } else if else_ret && !then_ret {
+                    *scopes = after_then;
+                }
+                then_ret && else_ret
+            }
+            Stmt::While { cond, body, .. } => {
+                self.check_expr(cond, &Type::Bool, scopes);
+                self.check_eval_order(&[cond], cond.span(), scopes);
+                let saved = scopes.clone();
+                self.check_block(body, scopes);
+                *scopes = saved;
+                false
+            }
+            Stmt::For {
+                var,
+                var_ty,
+                iter,
+                body,
+                span,
+            } => {
+                let elem_ty = match iter {
+                    Expr::Range { start, end, .. } => {
+                        if let Some(te) = var_ty {
+                            let t = self.resolve_type(te);
+                            self.check_expr(start, &t, scopes);
+                            self.check_expr(end, &t, scopes);
+                            t
+                        } else {
+                            let ts = self.infer_expr(start, scopes);
+                            let te = self.infer_expr(end, scopes);
+                            if ts.is_int() {
+                                self.check_expr(end, &ts, scopes);
+                                ts
+                            } else if te.is_int() {
+                                self.check_expr(start, &te, scopes);
+                                te
+                            } else {
+                                self.error(
+                                    "E0416",
+                                    "loop counter type annotation required for literal range",
+                                    *span,
+                                );
+                                Type::Error
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error("E0403", "expected range expression in for loop", iter.span());
+                        Type::Error
+                    }
+                };
+                if let Some(ref fn_key) = self.current_fn {
+                    self.local_types
+                        .insert((fn_key.clone(), *var), elem_ty.clone());
+                }
+                self.local_decl_types
+                    .insert((span.lo, span.hi), elem_ty.clone());
+                let saved = scopes.clone();
+                scopes.push(HashMap::new());
+                scopes.last_mut().unwrap().insert(
+                    *var,
+                    VarInfo {
+                        borrow_origin: None,
+                            match_origin: None,
+                        decl_id: 0,
+                        ty: elem_ty,
+                        mutable: false,
+                        is_loop_var: true,
+                        initialized: true,
+                    },
+                );
+                for s in &body.stmts {
+                    self.check_stmt(s, scopes);
+                }
+                self.check_dyn_scope_exit(body.span, scopes);
+                scopes.pop();
+                *scopes = saved;
+                false
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => self.check_match(scrutinee, arms, *span, scopes),
+            Stmt::Return { value, span } => {
+                let expected = self.current_ret.clone();
+                match (value, expected) {
+                    (None, Type::Unit) => {}
+                    (None, ret_ty) if ret_ty != Type::Error => {
+                        self.error(
+                            "E0403",
+                            format!("expected return value of type '{ret_ty}'"),
+                            *span,
+                        );
+                    }
+                    (Some(e), Type::Unit) => {
+                        self.infer_expr(e, scopes);
+                        self.error("E0403", "cannot return a value from void function", *span);
+                    }
+                    (Some(e), ret_ty) => {
+                        let value_ty = self.check_expr(e, &ret_ty, scopes);
+                        self.check_borrow_escape(e, &value_ty, *span, scopes);
+                        self.check_eval_order(&[e], *span, scopes);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Stmt::Block(b) => self.check_block(b, scopes),
+            Stmt::Unsafe { body, .. } => {
+                let prev = self.in_unsafe;
+                self.in_unsafe = true;
+                let r = self.check_block(body, scopes);
+                self.in_unsafe = prev;
+                r
+            }
+            Stmt::Defer { expr, .. } => {
+                self.defer_depth += 1;
+                self.infer_expr(expr, scopes);
+                self.check_eval_order(&[expr], expr.span(), scopes);
+                self.defer_depth -= 1;
+                false
+            }
+            Stmt::Pas { code, span } => {
+                if self.current_is_realtime {
+                    self.check_pas_realtime_tokens(code, *span);
+                }
+                false
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => false,
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+        scopes: &mut Vec<HashMap<Sym, VarInfo>>,
+    ) -> bool {
+        let scr_ty = self.infer_expr(scrutinee, scopes);
+        let scr_origin = self.root_and_decl(scrutinee, scopes);
+        if let Type::Result { ok: ok_ty, err: err_ty } = &scr_ty {
+            let mut has_ok = false;
+            let mut has_err = false;
+            let mut has_wildcard = false;
+            let mut all_arms_return = !arms.is_empty();
+            let mut non_ret_inits: Vec<Vec<HashMap<Sym, VarInfo>>> = Vec::new();
+            for arm in arms {
+                let mut arm_bindings = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => has_wildcard = true,
+                    Pattern::Path { segments, args, .. } if segments.len() == 1 => {
+                        match self.interner.resolve(segments[0]) {
+                            "ok" => {
+                                has_ok = true;
+                                if args.len() == 1 {
+                                    if let Pattern::Bind { name, .. } = &args[0] {
+                                        arm_bindings.push((*name, (**ok_ty).clone(), scr_origin));
+                                    }
+                                }
+                            }
+                            "err" => {
+                                has_err = true;
+                                if args.len() == 1 {
+                                    if let Pattern::Bind { name, .. } = &args[0] {
+                                        arm_bindings.push((*name, (**err_ty).clone(), scr_origin));
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.error("E0403", "invalid pattern for Result", arm.span);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error("E0403", "invalid pattern for Result", arm.span);
+                    }
+                }
+                let saved = scopes.clone();
+                scopes.push(HashMap::new());
+                for (bname, bty, borigin) in arm_bindings {
+                    scopes.last_mut().unwrap().insert(
+                        bname,
+                        VarInfo {
+                            borrow_origin: None,
+                            match_origin: borigin,
+                            decl_id: 0,
+                            ty: bty,
+                            mutable: false,
+                            is_loop_var: false,
+                            initialized: true,
+                        },
+                    );
+                }
+                let arm_ret = self.check_block(&arm.body, scopes);
+                scopes.pop();
+                if !arm_ret {
+                    all_arms_return = false;
+                    non_ret_inits.push(scopes.clone());
+                }
+                *scopes = saved;
+            }
+            if !has_wildcard && (!has_ok || !has_err) {
+                self.error(
+                    "E0409",
+                    "non-exhaustive match on Result: requires both 'ok' and 'err'",
+                    span,
+                );
+            } else if !non_ret_inits.is_empty() {
+                for (si, scope) in scopes.iter_mut().enumerate() {
+                    for (k, v) in scope.iter_mut() {
+                        if !v.initialized
+                            && non_ret_inits
+                                .iter()
+                                .all(|arm_sc| arm_sc.get(si).and_then(|m| m.get(k)).is_some_and(|vi| vi.initialized))
+                        {
+                            v.initialized = true;
+                        }
+                    }
+                }
+            }
+            return all_arms_return;
+        }
+        if let Type::Optional(inner) = &scr_ty {
+            let mut has_some = false;
+            let mut has_none = false;
+            let mut has_wildcard = false;
+            let mut all_arms_return = !arms.is_empty();
+            for arm in arms {
+                let mut arm_bindings = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => has_wildcard = true,
+                    Pattern::Path { segments, args, .. } if segments.len() == 1 => {
+                        match self.interner.resolve(segments[0]) {
+                            "some" => {
+                                has_some = true;
+                                if args.len() == 1 {
+                                    if let Pattern::Bind { name, .. } = &args[0] {
+                                        arm_bindings.push((*name, (**inner).clone(), scr_origin));
+                                    }
+                                }
+                            }
+                            "none" => {
+                                has_none = true;
+                            }
+                            _ => {
+                                self.error("E0403", "invalid pattern for Optional", arm.span);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error("E0403", "invalid pattern for Optional", arm.span);
+                    }
+                }
+                let saved = scopes.clone();
+                scopes.push(HashMap::new());
+                for (bname, bty, borigin) in arm_bindings {
+                    scopes.last_mut().unwrap().insert(
+                        bname,
+                        VarInfo {
+                            borrow_origin: None,
+                            match_origin: borigin,
+                            decl_id: 0,
+                            ty: bty,
+                            mutable: false,
+                            is_loop_var: false,
+                            initialized: true,
+                        },
+                    );
+                }
+                let arm_ret = self.check_block(&arm.body, scopes);
+                scopes.pop();
+                *scopes = saved;
+                if !arm_ret {
+                    all_arms_return = false;
+                }
+            }
+            if !has_wildcard && (!has_some || !has_none) {
+                self.error(
+                    "E0409",
+                    "non-exhaustive match on Optional: requires both 'some' and 'none'",
+                    span,
+                );
+            }
+            return all_arms_return;
+        }
+
+        let enum_def = match &scr_ty {
+            Type::Enum(esym) => self.enums.get(esym).cloned(),
+            _ => None,
+        };
+
+        let mut covered_cases: HashSet<Sym> = HashSet::new();
+        let mut has_wildcard = false;
+        let mut all_arms_return = !arms.is_empty();
+        let mut merged_inits: Option<Vec<HashMap<Sym, bool>>> = None;
+
+        for arm in arms {
+            let mut arm_bindings: Vec<(Sym, Type, Option<(Sym, u32)>)> = Vec::new();
+            let mut is_unreachable = has_wildcard;
+
+            match &arm.pattern {
+                Pattern::Wildcard(_) => {
+                    if let Some(ref edef) = enum_def {
+                        if covered_cases.len() == edef.cases.len() {
+                            is_unreachable = true;
+                        }
+                    }
+                    has_wildcard = true;
+                }
+                Pattern::Bind { name, .. } => {
+                    arm_bindings.push((*name, scr_ty.clone(), scr_origin));
+                    has_wildcard = true;
+                }
+                Pattern::Path {
+                    segments,
+                    args,
+                    span: pspan,
+                    ..
+                } => {
+                    if let Some(ref edef) = enum_def {
+                        let case_sym = if segments.len() == 2 && segments[0] == edef.name {
+                            Some(segments[1])
+                        } else if segments.len() == 1 {
+                            Some(segments[0])
+                        } else {
+                            None
+                        };
+                        if let Some(csym) = case_sym {
+                            if let Some((_, payload_tys)) =
+                                edef.cases.iter().find(|(cn, _)| *cn == csym)
+                            {
+                                if !covered_cases.insert(csym) {
+                                    is_unreachable = true;
+                                }
+                                if args.len() != payload_tys.len() {
+                                    self.error(
+                                        "E0403",
+                                        format!(
+                                            "enum case expects {} payload arguments, found {}",
+                                            payload_tys.len(),
+                                            args.len()
+                                        ),
+                                        *pspan,
+                                    );
+                                } else {
+                                    for (ap, pt) in args.iter().zip(payload_tys.iter()) {
+                                        if let Pattern::Bind { name, .. } = ap {
+                                            arm_bindings.push((*name, pt.clone(), scr_origin));
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.error("E0401", "unknown enum case in pattern", *pspan);
+                            }
+                        } else {
+                            self.error("E0403", "pattern does not match scrutinee enum", *pspan);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if is_unreachable {
+                self.warning("W0431", "unreachable match arm", arm.span);
+            }
+
+            let saved = scopes.clone();
+            scopes.push(HashMap::new());
+            for (bname, bty, borigin) in arm_bindings {
+                scopes.last_mut().unwrap().insert(
+                    bname,
+                    VarInfo {
+                        borrow_origin: None,
+                            match_origin: borigin,
+                        decl_id: 0,
+                        ty: bty,
+                        mutable: false,
+                        is_loop_var: false,
+                        initialized: true,
+                    },
+                );
+            }
+            let arm_ret = self.check_block(&arm.body, scopes);
+            scopes.pop();
+            if !arm_ret {
+                let arm_inits: Vec<HashMap<Sym, bool>> = scopes
+                    .iter()
+                    .map(|sc| sc.iter().map(|(&k, v)| (k, v.initialized)).collect())
+                    .collect();
+                merged_inits = Some(match merged_inits {
+                    None => arm_inits,
+                    Some(mut acc) => {
+                        for (a, b) in acc.iter_mut().zip(arm_inits.iter()) {
+                            for (k, v) in a.iter_mut() {
+                                *v = *v && *b.get(k).unwrap_or(&false);
+                            }
+                        }
+                        acc
+                    }
+                });
+            }
+            *scopes = saved;
+
+            if !arm_ret {
+                all_arms_return = false;
+            }
+        }
+
+        if let Some(inits) = merged_inits {
+            for (sc, init_map) in scopes.iter_mut().zip(inits.iter()) {
+                for (k, v) in sc.iter_mut() {
+                    if let Some(&is_init) = init_map.get(k) {
+                        v.initialized = v.initialized || is_init;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref edef) = enum_def {
+            if !has_wildcard {
+                for (csym, _) in &edef.cases {
+                    if !covered_cases.contains(csym) {
+                        self.error(
+                            "E0409",
+                            format!(
+                                "non-exhaustive match: missing case '{}'",
+                                self.interner.resolve(*csym)
+                            ),
+                            span,
+                        );
+                        break;
+                    }
+                }
+            }
+        } else if !has_wildcard && scr_ty != Type::Error {
+            self.error("E0409", "non-exhaustive match: missing '_' arm", span);
+        }
+
+        all_arms_return
+    }
+
+    fn check_lhs(
+        &mut self,
+        lhs: &Expr,
+        is_plain_assign: bool,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Type {
+        match lhs {
+            Expr::Ident { name, span } => {
+                if let Some(info) = self.lookup_var(*name, scopes) {
+                    if info.is_loop_var {
+                        self.error("E0411", "cannot assign to loop counter variable", *span);
+                        return Type::Error;
+                    }
+                    if !info.mutable {
+                        if is_plain_assign && !info.initialized {
+                            return info.ty.clone();
+                        }
+                        self.error("E0411", "cannot assign to immutable 'let' variable", *span);
+                        return Type::Error;
+                    }
+                    if !is_plain_assign && !info.initialized {
+                        self.error(
+                            "E0425",
+                            format!(
+                                "variable '{}' used before initialization",
+                                self.interner.resolve(*name)
+                            ),
+                            *span,
+                        );
+                    }
+                    let t = info.ty.clone();
+                    return self.record_expr_ty(*span, t);
+                }
+                if let Some(ft) = self.lookup_self_field(*name) {
+                    if !self.current_mutating {
+                        self.error(
+                            "E0428",
+                            "cannot mutate struct field in non-mutating method",
+                            *span,
+                        );
+                        return Type::Error;
+                    }
+                    return self.record_expr_ty(*span, ft);
+                }
+                if let Some(ty) = self.global_types.get(name).cloned() {
+                    if !self.global_mut.get(name).copied().unwrap_or(false) {
+                        self.error("E0411", "cannot assign to 'const'", *span);
+                        return Type::Error;
+                    }
+                    return self.record_expr_ty(*span, ty);
+                }
+                self.error(
+                    "E0401",
+                    format!("undefined identifier '{}'", self.interner.resolve(*name)),
+                    *span,
+                );
+                Type::Error
+            }
+            Expr::Index { base, index, span } => {
+                let base_ty = self.check_lhs(base, false, scopes);
+                self.check_expr(index, &Type::I32, scopes);
+                match base_ty {
+                    Type::Array { elem, .. } | Type::ParamArray { elem, .. } | Type::Span(elem) | Type::DynArray(elem) => *elem,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error("E0403", format!("cannot index into type '{other}'"), *span);
+                        Type::Error
+                    }
+                }
+            }
+            Expr::Member { base, name, span } => {
+                let base_ty = self.check_lhs(base, false, scopes);
+                match base_ty {
+                    Type::StructParam { fields, .. } => {
+                        if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
+                            return ft.clone();
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::StructMono { fields, .. } => {
+                        if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
+                            return ft.clone();
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::Struct(st_sym) => {
+                        if let Some(def) = self.structs.get(&st_sym) {
+                            if let Some((_, ft)) = def.fields.iter().find(|(fn_, _)| fn_ == name) {
+                                return ft.clone();
+                            }
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error("E0403", format!("type '{other}' has no fields"), *span);
+                        Type::Error
+                    }
+                }
+            }
+            _ => {
+                self.error("E0403", "expression is not assignable", lhs.span());
+                Type::Error
+            }
+        }
+    }
+
+    fn is_mutable_lvalue(&self, expr: &Expr, scopes: &[HashMap<Sym, VarInfo>]) -> bool {
+        match expr {
+            Expr::Ident { name, .. } => {
+                if let Some(info) = self.lookup_var(*name, scopes) {
+                    return info.mutable;
+                }
+                if self.lookup_self_field(*name).is_some() {
+                    return self.current_mutating;
+                }
+                self.global_mut.get(name).copied().unwrap_or(false)
+            }
+            Expr::Member { base, .. } | Expr::Index { base, .. } => {
+                self.is_mutable_lvalue(base, scopes)
+            }
+            _ => false,
+        }
+    }
+
+    fn record_expr_ty(&mut self, span: Span, ty: Type) -> Type {
+        self.expr_types.insert((span.lo, span.hi), ty.clone());
+        ty
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Type {
+        if *expected == Type::Error {
+            return Type::Error;
+        }
+        // Result<T, E> contextual checking for ok(v) / err(e)
+        if let Type::Result { ok: ok_ty, err: err_ty } = expected {
+            if let Expr::Call { callee, args, span, .. } = expr {
+                if let Expr::Ident { name, .. } = callee.as_ref() {
+                    match self.interner.resolve(*name) {
+                        "ok" => {
+                            if args.len() != 1 {
+                                self.error("E0403", "ok() expects 1 argument", *span);
+                                return Type::Error;
+                            }
+                            self.check_expr(&args[0].value, ok_ty, scopes);
+                            self.call_targets.insert(
+                                (span.lo, span.hi),
+                                CallTarget::ResultOk {
+                                    ok: (**ok_ty).clone(),
+                                    err: (**err_ty).clone(),
+                                },
+                            );
+                            return self.record_expr_ty(*span, expected.clone());
+                        }
+                        "err" => {
+                            if args.len() != 1 {
+                                self.error("E0403", "err() expects 1 argument", *span);
+                                return Type::Error;
+                            }
+                            self.check_expr(&args[0].value, err_ty, scopes);
+                            self.call_targets.insert(
+                                (span.lo, span.hi),
+                                CallTarget::ResultErr {
+                                    ok: (**ok_ty).clone(),
+                                    err: (**err_ty).clone(),
+                                },
+                            );
+                            return self.record_expr_ty(*span, expected.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // null_ptr() contextual checking for Ptr<T> / MutPtr<T>
+        if matches!(expected, Type::Ptr(_) | Type::MutPtr(_)) {
+            if let Expr::Call { callee, args, span, .. } = expr {
+                if let Expr::Ident { name, .. } = callee.as_ref() {
+                    if self.interner.resolve(*name) == "null_ptr" && args.is_empty() {
+                        self.call_targets.insert((span.lo, span.hi), CallTarget::NullPtr);
+                        return self.record_expr_ty(*span, expected.clone());
+                    }
+                }
+            }
+        }
+        // FuncPtr contextual checking (@realtime func -> func allowed; func -> @realtime func forbidden E0301)
+        if let Type::FuncPtr {
+            is_realtime: exp_rt,
+            params: exp_params,
+            ret: exp_ret,
+        } = expected
+        {
+            let actual = self.infer_expr(expr, scopes);
+            if let Type::FuncPtr {
+                is_realtime: act_rt,
+                params: act_params,
+                ret: act_ret,
+            } = &actual
+            {
+                if act_params == exp_params && act_ret == exp_ret {
+                    if *exp_rt && !*act_rt {
+                        self.error(
+                            "E0301",
+                            "non-@realtime function cannot be passed to @realtime func parameter",
+                            expr.span(),
+                        );
+                    }
+                    return self.record_expr_ty(expr.span(), expected.clone());
+                }
+            }
+        }
+        // Optional contextual checking: `none`, `some(v)`, and implicit T -> T? wrapping (R3)
+        if let Type::Optional(inner) = expected {
+            if let Expr::Ident { name, span } = expr {
+                if self.interner.resolve(*name) == "none" {
+                    return self.record_expr_ty(*span, expected.clone());
+                }
+            }
+            if let Expr::Call {
+                callee, args, span, ..
+            } = expr
+            {
+                if let Expr::Ident { name, .. } = callee.as_ref() {
+                    if self.interner.resolve(*name) == "some" {
+                        if args.len() != 1 {
+                            self.error("E0403", "some() expects 1 argument", *span);
+                            return Type::Error;
+                        }
+                        self.check_expr(&args[0].value, inner, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::BuiltinSome {
+                                inner: (**inner).clone(),
+                            },
+                        );
+                        return self.record_expr_ty(*span, expected.clone());
+                    }
+                }
+            }
+            // Check if expr already evaluates to Optional(inner) or should be implicitly wrapped
+            let actual = self.infer_expr(expr, scopes);
+            if actual == Type::Error {
+                return Type::Error;
+            }
+            if actual == *expected {
+                return actual;
+            }
+            if actual == **inner
+                || (actual == Type::IntLiteral && inner.is_int())
+                || (actual == Type::FloatLiteral && inner.is_float())
+            {
+                let sp = expr.span();
+                self.implicit_wraps.insert((sp.lo, sp.hi), (**inner).clone());
+                return self.record_expr_ty(sp, expected.clone());
+            }
+            self.error(
+                "E0403",
+                format!("type mismatch: expected '{expected}', found '{actual}'"),
+                expr.span(),
+            );
+            return Type::Error;
+        }
+        match expr {
+            Expr::Int { value, span } => {
+                if expected.is_int() {
+                    if !expected.int_range_ok(*value, false) {
+                        self.error(
+                            "E0407",
+                            format!("integer literal {value} out of range for '{expected}'"),
+                            *span,
+                        );
+                    }
+                    return self.record_expr_ty(*span, expected.clone());
+                }
+                if expected.is_float() {
+                    return self.record_expr_ty(*span, expected.clone());
+                }
+                if let Type::GenericParam { constraint, .. } = expected {
+                    // S2-D6: integer literal valid if valid for all members of constraint
+                    let ok = match constraint.map(|c| self.interner.resolve(c)) {
+                        Some("Numeric") | Some("Integer") | Some("SignedInt") => *value <= 127,
+                        Some("UnsignedInt") => *value <= 255,
+                        Some("Float") => true,
+                        _ => false,
+                    };
+                    if ok {
+                        return self.record_expr_ty(*span, expected.clone());
+                    }
+                }
+                self.error(
+                    "E0403",
+                    format!("expected '{expected}', found integer literal"),
+                    *span,
+                );
+                Type::Error
+            }
+            Expr::Float { width, span, .. } => {
+                if let Type::GenericParam { constraint, .. } = expected {
+                    // S2-D6: float literal only allowed when constraint is Float
+                    if constraint.map(|c| self.interner.resolve(c)) == Some("Float") {
+                        return self.record_expr_ty(*span, expected.clone());
+                    }
+                    self.error(
+                        "E0403",
+                        "float literal is only valid for Float-constrained generic type",
+                        *span,
+                    );
+                    return Type::Error;
+                }
+                match width {
+                    Some(FloatWidth::F32) => {
+                        if *expected == Type::F32 {
+                            return self.record_expr_ty(*span, Type::F32);
+                        }
+                        self.error("E0403", format!("expected '{expected}', found 'f32'"), *span);
+                        Type::Error
+                    }
+                    Some(FloatWidth::F64) => {
+                        if *expected == Type::F64 {
+                            return self.record_expr_ty(*span, Type::F64);
+                        }
+                        self.error("E0403", format!("expected '{expected}', found 'f64'"), *span);
+                        Type::Error
+                    }
+                    None => {
+                        if expected.is_float() {
+                            return self.record_expr_ty(*span, expected.clone());
+                        }
+                        self.error(
+                            "E0403",
+                            format!("expected '{expected}', found float literal"),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                }
+            }
+            Expr::ArrayLit { elems, span } => match expected {
+                Type::Array { elem, len } => {
+                    if elems.len() != *len as usize {
+                        self.error(
+                            "E0403",
+                            format!(
+                                "array literal has {} elements, expected {}",
+                                elems.len(),
+                                len
+                            ),
+                            *span,
+                        );
+                    }
+                    for e in elems {
+                        self.check_expr(e, elem, scopes);
+                    }
+                    self.record_expr_ty(*span, expected.clone())
+                }
+                _ => {
+                    self.error(
+                        "E0403",
+                        format!("expected '{expected}', found array literal"),
+                        *span,
+                    );
+                    Type::Error
+                }
+            },
+            _ => {
+                let actual = self.infer_expr(expr, scopes);
+                if actual == Type::Error {
+                    return Type::Error;
+                }
+                if actual == Type::IntLiteral && expected.is_int() {
+                    return self.record_expr_ty(expr.span(), expected.clone());
+                }
+                if actual == Type::FloatLiteral && expected.is_float() {
+                    return self.record_expr_ty(expr.span(), expected.clone());
+                }
+                if actual != *expected {
+                    self.error(
+                        "E0403",
+                        format!("type mismatch: expected '{expected}', found '{actual}'"),
+                        expr.span(),
+                    );
+                    return Type::Error;
+                }
+                actual
+            }
+        }
+    }
+
+    fn infer_expr(&mut self, expr: &Expr, scopes: &[HashMap<Sym, VarInfo>]) -> Type {
+        match expr {
+            Expr::Int { span, .. } => self.record_expr_ty(*span, Type::IntLiteral),
+            Expr::Float { width, span, .. } => {
+                let t = match width {
+                    Some(FloatWidth::F32) => Type::F32,
+                    Some(FloatWidth::F64) => Type::F64,
+                    None => Type::FloatLiteral,
+                };
+                self.record_expr_ty(*span, t)
+            }
+            Expr::Bool { span, .. } => self.record_expr_ty(*span, Type::Bool),
+            Expr::Str { span, .. } => {
+                self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                self.record_expr_ty(*span, Type::String)
+            }
+            Expr::ByteStr { span, .. } => {
+                // Static ROM byte slice — zero allocation, @realtime safe!
+                self.uses_pointermath = true;
+                self.record_expr_ty(*span, Type::Span(Box::new(Type::U8)))
+            }
+            Expr::StrInterp { parts, span } => {
+                self.uses_sysutils = true;
+                self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                for part in parts {
+                    if let StrInterpPart::Expr { expr, spec } = part {
+                        let ety = self.infer_expr(expr, scopes);
+                        if ety != Type::Error
+                            && ety != Type::String
+                            && ety != Type::Bool
+                            && !ety.is_numeric()
+                            && !matches!(ety, Type::IntLiteral | Type::FloatLiteral)
+                        {
+                            self.error(
+                                "E0403",
+                                "string interpolation supports String, bool, and numeric expressions",
+                                expr.span(),
+                            );
+                        }
+                        if let Some(sp_sym) = spec {
+                            let sp_str = self.interner.resolve(*sp_sym);
+                            let valid = (sp_str.starts_with('.')
+                                && sp_str.ends_with('f')
+                                && sp_str[1..sp_str.len() - 1]
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit())
+                                && sp_str.len() >= 3)
+                                || (sp_str.starts_with('0')
+                                    && sp_str.ends_with('d')
+                                    && sp_str[1..sp_str.len() - 1]
+                                        .chars()
+                                        .all(|c| c.is_ascii_digit())
+                                    && sp_str.len() >= 3)
+                                || sp_str == "x"
+                                || sp_str == "X";
+                            if !valid {
+                                self.error(
+                                    "E0403",
+                                    format!(
+                                        "unsupported format specifier ':{sp_str}' (supported: :.Nf, :0Nd, :x, :X)"
+                                    ),
+                                    expr.span(),
+                                );
+                            }
+                        }
+                    }
+                }
+                self.record_expr_ty(*span, Type::String)
+            }
+            Expr::Ident { name, span } => {
+                if let Some(info) = self.lookup_var(*name, scopes) {
+                    if !info.initialized {
+                        self.error(
+                            "E0425",
+                            format!(
+                                "variable '{}' used before initialization",
+                                self.interner.resolve(*name)
+                            ),
+                            *span,
+                        );
+                    }
+                    if info.ty == Type::String {
+                        self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                    }
+                    return self.record_expr_ty(*span, info.ty.clone());
+                }
+                if self.current_const_params.contains(name)
+                    || self.current_const_subst.contains_key(name)
+                {
+                    return self.record_expr_ty(*span, Type::IntLiteral);
+                }
+                if let Some(ft) = self.lookup_self_field(*name) {
+                    if ft == Type::String {
+                        self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                    }
+                    return self.record_expr_ty(*span, ft);
+                }
+                if let Some(ty) = self.global_types.get(name).cloned() {
+                    return self.record_expr_ty(*span, ty);
+                }
+                self.error(
+                    "E0401",
+                    format!("undefined identifier '{}'", self.interner.resolve(*name)),
+                    *span,
+                );
+                Type::Error
+            }
+            Expr::Unary { op, operand, span } => match op {
+                UnOp::Neg => {
+                    let t = self.infer_expr(operand, scopes);
+                    if t == Type::Error
+                        || t.is_numeric()
+                        || matches!(t, Type::IntLiteral | Type::FloatLiteral | Type::GenericParam { .. })
+                    {
+                        self.record_expr_ty(*span, t)
+                    } else {
+                        self.error("E0403", format!("cannot negate type '{t}'"), *span);
+                        Type::Error
+                    }
+                }
+                UnOp::Not => {
+                    self.check_expr(operand, &Type::Bool, scopes);
+                    self.record_expr_ty(*span, Type::Bool)
+                }
+                UnOp::BitNot => {
+                    let t = self.infer_expr(operand, scopes);
+                    if t.is_int() || t == Type::IntLiteral || t == Type::Error {
+                        self.record_expr_ty(*span, t)
+                    } else {
+                        self.error("E0403", format!("cannot bitwise-not type '{t}'"), *span);
+                        Type::Error
+                    }
+                }
+                UnOp::Addr => {
+                    self.error("E0429", "'&' only allowed for inout arguments or 'as dyn I'", *span);
+                    Type::Error
+                }
+            },
+            Expr::Binary { op, lhs, rhs, span } => match op {
+                BinOp::And | BinOp::Or => {
+                    self.check_expr(lhs, &Type::Bool, scopes);
+                    self.check_expr(rhs, &Type::Bool, scopes);
+                    self.record_expr_ty(*span, Type::Bool)
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                    let tl = self.infer_expr(lhs, scopes);
+                    let tr = self.infer_expr(rhs, scopes);
+                    if tl == Type::Error || tr == Type::Error {
+                        return self.record_expr_ty(*span, Type::Bool);
+                    }
+                    if tl == Type::String || tr == Type::String {
+                        self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                    }
+                    if tl == Type::IntLiteral && tr.is_int() {
+                        self.check_expr(lhs, &tr, scopes);
+                    } else if tr == Type::IntLiteral && tl.is_int() {
+                        self.check_expr(rhs, &tl, scopes);
+                    } else if tl == Type::FloatLiteral && tr.is_float() {
+                        self.check_expr(lhs, &tr, scopes);
+                    } else if tr == Type::FloatLiteral && tl.is_float() {
+                        self.check_expr(rhs, &tl, scopes);
+                    } else if tl != tr {
+                        self.error(
+                            "E0403",
+                            format!("cannot compare '{tl}' and '{tr}'"),
+                            *span,
+                        );
+                    }
+                    self.record_expr_ty(*span, Type::Bool)
+                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => {
+                    let tl = self.infer_expr(lhs, scopes);
+                    let tr = self.infer_expr(rhs, scopes);
+                    if tl == Type::Error || tr == Type::Error {
+                        return Type::Error;
+                    }
+                    if *op == BinOp::Add && tl == Type::String && tr == Type::String {
+                        self.add_effect(EffectSet::STRING_OP.union(EffectSet::ALLOC));
+                        return self.record_expr_ty(*span, Type::String);
+                    }
+                    let common = if tl == Type::IntLiteral && tr.is_int() {
+                        self.check_expr(lhs, &tr, scopes);
+                        tr
+                    } else if tr == Type::IntLiteral && tl.is_int() {
+                        self.check_expr(rhs, &tl, scopes);
+                        tl
+                    } else if tl == Type::FloatLiteral && tr.is_float() {
+                        self.check_expr(lhs, &tr, scopes);
+                        tr
+                    } else if tr == Type::FloatLiteral && tl.is_float() {
+                        self.check_expr(rhs, &tl, scopes);
+                        tl
+                    } else if tl == tr {
+                        tl
+                    } else {
+                        self.error(
+                            "E0403",
+                            format!("binary operand type mismatch: '{tl}' vs '{tr}'"),
+                            *span,
+                        );
+                        return Type::Error;
+                    };
+                    if let Type::GenericParam { constraint, .. } = &common {
+                        let allowed = matches!(
+                            constraint.map(|c| self.interner.resolve(c)),
+                            Some("Numeric" | "Integer" | "SignedInt" | "UnsignedInt" | "Float")
+                        );
+                        if !allowed {
+                            self.error("E0419", "generic type constraint does not support arithmetic", *span);
+                            return Type::Error;
+                        }
+                    }
+                    if *op == BinOp::Div && common.is_int() {
+                        self.error(
+                            "E0403",
+                            "'/' is float-only; use idiv(a, b) for integers",
+                            *span,
+                        );
+                        return Type::Error;
+                    }
+                    if *op == BinOp::Mod && !common.is_int() && common != Type::IntLiteral {
+                        self.error("E0403", "'%' requires integer operands", *span);
+                        return Type::Error;
+                    }
+                    self.record_expr_ty(*span, common)
+                }
+                BinOp::Coalesce => {
+                    let tl = self.infer_expr(lhs, scopes);
+                    match tl {
+                        Type::Optional(inner) => {
+                            self.check_expr(rhs, &inner, scopes);
+                            self.record_expr_ty(*span, *inner)
+                        }
+                        Type::Error => Type::Error,
+                        other => {
+                            self.error(
+                                "E0403",
+                                format!("'??' requires Optional left operand, found '{other}'"),
+                                *span,
+                            );
+                            Type::Error
+                        }
+                    }
+                }
+            },
+            Expr::Unwrap { operand, span } => {
+                let t = self.infer_expr(operand, scopes);
+                match t {
+                    Type::Optional(inner) => self.record_expr_ty(*span, *inner),
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error(
+                            "E0403",
+                            format!("'!' requires Optional operand, found '{other}'"),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                }
+            }
+            Expr::Call {
+                callee,
+                generics,
+                args,
+                span,
+            } => self.infer_call(callee, generics, args, *span, scopes),
+            Expr::Member { base, name, span } => {
+                if let Expr::Ident { name: uname, .. } = base.as_ref() {
+                    let unit_str = self.interner.resolve(*uname);
+                    if let Some(imp) = self.ctx.imports.get(unit_str) {
+                        if let Some(gty) = imp.pub_globals.get(name) {
+                            return self.record_expr_ty(*span, gty.clone());
+                        }
+                        if imp.priv_names.contains(name) {
+                            self.error(
+                                "E0442",
+                                format!(
+                                    "symbol '{}' in unit '{unit_str}' is private",
+                                    self.interner.resolve(*name)
+                                ),
+                                *span,
+                            );
+                            return Type::Error;
+                        }
+                        self.error(
+                            "E0401",
+                            format!(
+                                "symbol '{}' not found in unit '{unit_str}'",
+                                self.interner.resolve(*name)
+                            ),
+                            *span,
+                        );
+                        return Type::Error;
+                    }
+                }
+                if let Expr::Ident { name: ename, .. } = base.as_ref() {
+                    if let Some(edef) = self.enums.get(ename).cloned() {
+                        if let Some((_, payload)) = edef.cases.iter().find(|(cn, _)| cn == name) {
+                            if !payload.is_empty() {
+                                self.error("E0403", "enum case requires payload arguments", *span);
+                                return Type::Error;
+                            }
+                            return self.record_expr_ty(*span, Type::Enum(*ename));
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown enum case '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        return Type::Error;
+                    }
+                }
+                let base_ty = self.infer_expr(base, scopes);
+                match base_ty {
+                    Type::Span(_) | Type::DynArray(_) | Type::String
+                        if self.interner.resolve(*name) == "len" =>
+                    {
+                        return self.record_expr_ty(*span, Type::I32);
+                    }
+                    Type::String if self.interner.resolve(*name) == "is_empty" => {
+                        return self.record_expr_ty(*span, Type::Bool);
+                    }
+                    Type::Array { len: _, .. } | Type::ParamArray { .. } if self.interner.resolve(*name) == "len" => {
+                        return self.record_expr_ty(*span, Type::I32);
+                    }
+                    Type::StructParam { fields, .. } => {
+                        if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
+                            return self.record_expr_ty(*span, ft.clone());
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::StructMono { fields, .. } => {
+                        if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
+                            return self.record_expr_ty(*span, ft.clone());
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::Struct(st_sym) => {
+                        if let Some(def) = self.structs.get(&st_sym) {
+                            if let Some((_, ft)) = def.fields.iter().find(|(fn_, _)| fn_ == name) {
+                                return self.record_expr_ty(*span, ft.clone());
+                            }
+                        }
+                        self.error(
+                            "E0401",
+                            format!("unknown field '{}'", self.interner.resolve(*name)),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error("E0403", format!("type '{other}' has no members"), *span);
+                        Type::Error
+                    }
+                }
+            }
+            Expr::Index { base, index, span } => {
+                let base_ty = self.infer_expr(base, scopes);
+                if let Expr::Range { start, end, inclusive, .. } = index.as_ref() {
+                    if *inclusive {
+                        self.error("E0403", "slicing requires half-open range '..<'", index.span());
+                    }
+                    self.check_expr(start, &Type::I32, scopes);
+                    self.check_expr(end, &Type::I32, scopes);
+                    match base_ty {
+                        Type::Array { elem, .. } | Type::ParamArray { elem, .. } | Type::Span(elem) | Type::DynArray(elem) => {
+                            self.uses_pointermath = true;
+                            return self.record_expr_ty(*span, Type::Span(elem));
+                        }
+                        Type::Error => return Type::Error,
+                        other => {
+                            self.error("E0403", format!("cannot slice '{other}'"), *span);
+                            return Type::Error;
+                        }
+                    }
+                }
+                self.check_expr(index, &Type::I32, scopes);
+                match base_ty {
+                    Type::Array { elem, .. } | Type::ParamArray { elem, .. } | Type::Span(elem) | Type::DynArray(elem) => {
+                        self.record_expr_ty(*span, *elem)
+                    }
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error("E0403", format!("cannot index into '{other}'"), *span);
+                        Type::Error
+                    }
+                }
+            }
+            Expr::Cast { expr, ty, span } => {
+                let dst_ty = self.resolve_type(ty);
+                // &x as dyn I
+                if let Type::DynInterface(isym) = dst_ty {
+                    match expr.as_ref() {
+                        Expr::Unary {
+                            op: UnOp::Addr,
+                            operand,
+                            span: addr_sp,
+                        } => {
+                            if !self.is_mutable_lvalue(operand, scopes) {
+                                self.error(
+                                    "E0429",
+                                    "'&' for 'as dyn' requires a mutable lvalue (var/inout)",
+                                    *addr_sp,
+                                );
+                            }
+                            let op_ty = self.infer_expr(operand, scopes);
+                            if let Type::Struct(ssym) = op_ty {
+                                let conforms = self
+                                    .structs
+                                    .get(&ssym)
+                                    .map(|s| s.ifaces.contains(&isym))
+                                    .unwrap_or(false);
+                                if !conforms {
+                                    self.error(
+                                        "E0417",
+                                        format!(
+                                            "struct '{}' does not implement interface '{}'",
+                                            self.interner.resolve(ssym),
+                                            self.interner.resolve(isym)
+                                        ),
+                                        *span,
+                                    );
+                                } else {
+                                    self.dyn_casts.insert((span.lo, span.hi), (ssym, isym));
+                                }
+                            } else if op_ty != Type::Error {
+                                self.error("E0417", "only structs can be cast to dyn interface", *span);
+                            }
+                            return self.record_expr_ty(*span, Type::DynInterface(isym));
+                        }
+                        _ => {
+                            self.error("E0429", "casting to 'dyn' requires '&' lvalue", *span);
+                            return Type::Error;
+                        }
+                    }
+                }
+
+                let src_ty = self.infer_expr(expr, scopes);
+                if src_ty == Type::Error || dst_ty == Type::Error {
+                    return Type::Error;
+                }
+                if (src_ty.is_numeric()
+                    || matches!(src_ty, Type::IntLiteral | Type::FloatLiteral))
+                    && dst_ty.is_numeric()
+                {
+                    self.record_expr_ty(*span, dst_ty)
+                } else {
+                    self.error("E0423", format!("cannot cast '{src_ty}' as '{dst_ty}'"), *span);
+                    Type::Error
+                }
+            }
+            Expr::ArrayLit { elems, span } => {
+                if elems.is_empty() {
+                    self.error("E0416", "empty array literal requires type annotation", *span);
+                    return Type::Error;
+                }
+                let first = self.infer_expr(&elems[0], scopes);
+                self.check_borrow_escape(&elems[0], &first, elems[0].span(), scopes);
+                for e in &elems[1..] {
+                    let elem_ty = self.check_expr(e, &first, scopes);
+                    self.check_borrow_escape(e, &elem_ty, e.span(), scopes);
+                }
+                self.record_expr_ty(
+                    *span,
+                    Type::Array {
+                        elem: Box::new(first),
+                        len: elems.len() as u32,
+                    },
+                )
+            }
+            Expr::FnLit {
+                params,
+                ret,
+                body,
+                span,
+            } => {
+                // L2: pure non-capturing function pointer; check body with EMPTY outer local scopes!
+                let mut resolved_params = Vec::new();
+                let mut param_tys = Vec::new();
+                let mut fn_scope = HashMap::new();
+                for p in params {
+                    let pt = self.resolve_type(&p.ty);
+                    param_tys.push(pt.clone());
+                    resolved_params.push((p.name, p.passing, pt.clone()));
+                    fn_scope.insert(
+                        p.name,
+                        VarInfo {
+                            borrow_origin: None,
+                            match_origin: None,
+                            decl_id: 0,
+                            ty: pt,
+                            mutable: p.passing == Passing::InOut,
+                            is_loop_var: false,
+                            initialized: true,
+                        },
+                    );
+                }
+                let ret_ty = ret
+                    .as_ref()
+                    .map(|r| self.resolve_type(r))
+                    .unwrap_or(Type::Unit);
+
+                let id = self.fn_lits.len();
+                let fn_key = FnKey::FnLit(id);
+                let saved_fn = self.current_fn.clone();
+                let saved_ret = self.current_ret.clone();
+                let saved_struct = self.current_struct;
+                let saved_mut = self.current_mutating;
+                let saved_rt = self.current_is_realtime;
+                let prev_diag_len = self.diags.len();
+
+                self.current_fn = Some(fn_key.clone());
+                self.current_ret = ret_ty.clone();
+                self.current_struct = None;
+                self.current_mutating = false;
+                self.current_is_realtime = false;
+
+                let mut empty_outer = vec![fn_scope];
+                let borrow_saved = self.borrow_enter(body);
+                let _ = self.check_block(body, &mut empty_outer);
+                self.borrow_exit(borrow_saved);
+
+                // If any E0401 inside FnLit matched an outer local variable, retag as E0436 (capture forbidden)
+                for d in &mut self.diags[prev_diag_len..] {
+                    if d.code == "E0401" {
+                        for sc in scopes {
+                            for &outer_sym in sc.keys() {
+                                let outer_name = self.interner.resolve(outer_sym);
+                                if d.message.contains(&format!("'{outer_name}'")) {
+                                    d.code = "E0436";
+                                    d.message = format!(
+                                        "fn literal cannot capture local variable '{outer_name}'; use struct + dyn interface"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let direct_eff = self
+                    .fn_direct_effects
+                    .get(&fn_key)
+                    .copied()
+                    .unwrap_or(EffectSet::NONE);
+                let is_rt = !direct_eff.has_rt_forbidden();
+
+                self.current_fn = saved_fn;
+                self.current_ret = saved_ret;
+                self.current_struct = saved_struct;
+                self.current_mutating = saved_mut;
+                self.current_is_realtime = saved_rt;
+
+                let name = format!("_fn_{id}");
+                self.fn_lit_names.insert((span.lo, span.hi), name.clone());
+                self.fn_lits.push(HoistedFnLit {
+                    id,
+                    name,
+                    params: resolved_params,
+                    ret: ret_ty.clone(),
+                    body: body.clone(),
+                    is_realtime: is_rt,
+                });
+
+                self.record_expr_ty(
+                    *span,
+                    Type::FuncPtr {
+                        is_realtime: is_rt,
+                        params: param_tys,
+                        ret: Box::new(ret_ty),
+                    },
+                )
+            }
+            Expr::Range { .. } | Expr::Error(_) => Type::Error,
+        }
+    }
+
+    fn infer_call(
+        &mut self,
+        callee: &Expr,
+        generics: &[TypeExpr],
+        args: &[Arg],
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Type {
+        // 1. Struct literal constructor
+        if let Expr::Ident { name, .. } = callee {
+            if let Some(sdef) = self.structs.get(name).cloned() {
+                let mono_ty: Option<Type> = if !sdef.const_params.is_empty() {
+                    self.collect_const_args(name, &sdef.const_params.clone(), generics, span)
+                        .map(|vals| self.instantiate_struct_mono(*name, vals))
+                } else if !generics.is_empty() {
+                    self.error(
+                        "E0452",
+                        format!(
+                            "struct '{}' takes no generic arguments",
+                            self.interner.resolve(*name)
+                        ),
+                        span,
+                    );
+                    None
+                } else {
+                    None
+                };
+                let check_fields: Vec<(Sym, Type)> = match &mono_ty {
+                    Some(Type::StructMono { fields, .. }) => fields.clone(),
+                    _ => sdef.fields.clone(),
+                };
+                let result_ty = mono_ty
+                    .clone()
+                    .unwrap_or_else(|| Type::Struct(*name));
+                if args.len() != check_fields.len() {
+                    self.error(
+                        "E0403",
+                        format!(
+                            "struct '{}' expects {} fields, found {}",
+                            self.interner.resolve(*name),
+                            check_fields.len(),
+                            args.len()
+                        ),
+                        span,
+                    );
+                    return self.record_expr_ty(span, result_ty);
+                }
+                let mut seen_fields: HashSet<Sym> = HashSet::new();
+                for arg in args {
+                    match arg.label {
+                        Some(lbl) => {
+                            if let Some((_, ft)) = check_fields.iter().find(|(fn_, _)| *fn_ == lbl) {
+                                if !seen_fields.insert(lbl) {
+                                    self.error("E0403", "duplicate field in struct literal", arg.span);
+                                }
+                                let arg_ty = self.check_expr(&arg.value, ft, scopes);
+                                self.check_borrow_escape(&arg.value, &arg_ty, arg.span, scopes);
+                            } else {
+                                self.error(
+                                    "E0403",
+                                    format!("unknown field '{}'", self.interner.resolve(lbl)),
+                                    arg.span,
+                                );
+                            }
+                        }
+                        None => {
+                            self.error("E0403", "struct literal requires field labels", arg.span);
+                        }
+                    }
+                }
+                return self.record_expr_ty(span, result_ty);
+            }
+        }
+
+        // 2. Unit-qualified call / Enum payload constructor / Struct method / Dyn method / Generic interface method
+        if let Expr::Member { base, name, .. } = callee {
+            if let Expr::Ident { name: uname, .. } = base.as_ref() {
+                let unit_str = self.interner.resolve(*uname);
+                if let Some(imp) = self.ctx.imports.get(unit_str).cloned() {
+                    if let Some(ifunc) = imp.pub_funcs.get(name).cloned() {
+                        self.add_effect(ifunc.effects);
+                        self.check_call_args(&ifunc.params, args, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::Free {
+                                mangled_name: ifunc.mangled_name,
+                                is_realtime: ifunc.is_realtime,
+                            },
+                        );
+                        return self.record_expr_ty(span, ifunc.ret);
+                    }
+                    if imp.priv_names.contains(name) {
+                        self.error(
+                            "E0442",
+                            format!(
+                                "symbol '{}' in unit '{unit_str}' is private",
+                                self.interner.resolve(*name)
+                            ),
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                    self.error(
+                        "E0401",
+                        format!(
+                            "symbol '{}' not found in unit '{unit_str}'",
+                            self.interner.resolve(*name)
+                        ),
+                        span,
+                    );
+                    return Type::Error;
+                }
+            }
+            if let Expr::Ident { name: ename, .. } = base.as_ref() {
+                if let Some(edef) = self.enums.get(ename).cloned() {
+                    if let Some((_, payload)) = edef.cases.iter().find(|(cn, _)| cn == name) {
+                        if args.len() != payload.len() {
+                            self.error("E0403", "enum payload argument count mismatch", span);
+                        } else {
+                            for (arg, pt) in args.iter().zip(payload.iter()) {
+                                self.check_expr(&arg.value, pt, scopes);
+                            }
+                        }
+                        return self.record_expr_ty(span, Type::Enum(*ename));
+                    }
+                    self.error("E0401", "unknown enum case", span);
+                    return Type::Error;
+                }
+            }
+
+            let base_ty = self.infer_expr(base, scopes);
+            let mname = self.interner.resolve(*name);
+            match base_ty.clone() {
+                Type::String if mname == "bytes" => {
+                    if !args.is_empty() {
+                        self.error("E0403", "String.bytes() takes no arguments", span);
+                        return Type::Error;
+                    }
+                    self.uses_pointermath = true;
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::StringBytes);
+                    return self.record_expr_ty(span, Type::Span(Box::new(Type::U8)));
+                }
+                Type::String if mname == "c_str" => {
+                    if !args.is_empty() {
+                        self.error("E0403", "String.c_str() takes no arguments", span);
+                        return Type::Error;
+                    }
+                    self.uses_pointermath = true;
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::StringCStr);
+                    return self.record_expr_ty(span, Type::Ptr(Box::new(Type::U8)));
+                }
+                Type::Array { elem, len } if mname == "span" => {
+                    self.uses_pointermath = true;
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::SpanFromArray {
+                            elem: (*elem).clone(),
+                            len,
+                        },
+                    );
+                    return self.record_expr_ty(span, Type::Span(elem));
+                }
+                Type::Span(elem) if mname == "ptr" => {
+                    self.uses_pointermath = true;
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::SpanPtr {
+                            elem: (*elem).clone(),
+                        },
+                    );
+                    let res = if self.is_mutable_lvalue(base, scopes) {
+                        Type::MutPtr(elem)
+                    } else {
+                        Type::Ptr(elem)
+                    };
+                    return self.record_expr_ty(span, res);
+                }
+                Type::Arena => match mname {
+                    "alloc" => {
+                        if generics.len() != 1 || args.len() != 1 {
+                            self.error("E0403", "arena.alloc<T>(n) expects 1 type arg and 1 count arg", span);
+                            return Type::Error;
+                        }
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot call mutating arena.alloc on immutable Arena", span);
+                        }
+                        let elem = self.resolve_type(&generics[0]);
+                        self.check_expr(&args[0].value, &Type::I32, scopes);
+                        self.uses_pointermath = true;
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::ArenaAlloc { elem: elem.clone() },
+                        );
+                        return self.record_expr_ty(span, Type::Span(Box::new(elem)));
+                    }
+                    "reset" => {
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot call mutating arena.reset on immutable Arena", span);
+                        }
+                        let backing = self.root_and_decl(base, scopes);
+                        self.check_borrow_mutation(backing, span, scopes);
+                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaReset);
+                        return self.record_expr_ty(span, Type::Unit);
+                    }
+                    "claim" => {
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot call mutating arena.claim on immutable Arena", span);
+                        }
+                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaClaim);
+                        return self.record_expr_ty(span, Type::Unit);
+                    }
+                    "remaining" => {
+                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaRemaining);
+                        return self.record_expr_ty(span, Type::I32);
+                    }
+                    _ => {
+                        self.error("E0401", format!("unknown Arena method '{mname}'"), span);
+                        return Type::Error;
+                    }
+                },
+                Type::Ptr(elem) | Type::MutPtr(elem) => {
+                    let is_mut_ptr = matches!(base_ty, Type::MutPtr(_));
+                    match mname {
+                        "read" => {
+                            if !self.in_unsafe {
+                                self.error("E0437", "pointer read() requires an unsafe block", span);
+                            }
+                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrRead);
+                            return self.record_expr_ty(span, *elem);
+                        }
+                        "write" => {
+                            if !self.in_unsafe {
+                                self.error("E0437", "pointer write() requires an unsafe block", span);
+                            }
+                            if !is_mut_ptr {
+                                self.error("E0427", "cannot write through read-only Ptr<T>; use MutPtr<T>", span);
+                            }
+                            if args.len() != 1 {
+                                self.error("E0403", "write() expects 1 argument", span);
+                            } else {
+                                self.check_expr(&args[0].value, &elem, scopes);
+                            }
+                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrWrite);
+                            return self.record_expr_ty(span, Type::Unit);
+                        }
+                        "add" => {
+                            if !self.in_unsafe {
+                                self.error("E0437", "pointer add() requires an unsafe block", span);
+                            }
+                            if args.len() != 1 {
+                                self.error("E0403", "add() expects 1 i32 offset", span);
+                            } else {
+                                self.check_expr(&args[0].value, &Type::I32, scopes);
+                            }
+                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrAdd);
+                            return self.record_expr_ty(span, base_ty);
+                        }
+                        "is_null" => {
+                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrIsNull);
+                            return self.record_expr_ty(span, Type::Bool);
+                        }
+                        _ => {
+                            self.error("E0401", format!("unknown pointer method '{mname}'"), span);
+                            return Type::Error;
+                        }
+                    }
+                }
+                Type::DynArray(elem) => match mname {
+                    "push" => {
+                        self.add_effect(EffectSet::ALLOC);
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot push to immutable dynamic array", span);
+                        }
+                        let backing = self.root_and_decl(base, scopes);
+                        self.check_borrow_mutation(backing, span, scopes);
+                        if args.len() != 1 {
+                            self.error("E0403", "push() expects 1 argument", span);
+                        } else {
+                            self.check_expr(&args[0].value, &elem, scopes);
+                        }
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynArrPush { elem: (*elem).clone() },
+                        );
+                        return self.record_expr_ty(span, Type::Unit);
+                    }
+                    "resize" => {
+                        self.add_effect(EffectSet::ALLOC);
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot resize immutable dynamic array", span);
+                        }
+                        let backing = self.root_and_decl(base, scopes);
+                        self.check_borrow_mutation(backing, span, scopes);
+                        if args.len() != 1 {
+                            self.error("E0403", "resize() expects 1 i32 length", span);
+                        } else {
+                            self.check_expr(&args[0].value, &Type::I32, scopes);
+                        }
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynArrResize { elem: (*elem).clone() },
+                        );
+                        return self.record_expr_ty(span, Type::Unit);
+                    }
+                    "clear" => {
+                        self.add_effect(EffectSet::ALLOC);
+                        if !self.is_mutable_lvalue(base, scopes) {
+                            self.error("E0427", "cannot clear immutable dynamic array", span);
+                        }
+                        let backing = self.root_and_decl(base, scopes);
+                        self.check_borrow_mutation(backing, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynArrClear { elem: (*elem).clone() },
+                        );
+                        return self.record_expr_ty(span, Type::Unit);
+                    }
+                    "clone" => {
+                        self.add_effect(EffectSet::ALLOC);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynArrClone { elem: (*elem).clone() },
+                        );
+                        return self.record_expr_ty(span, Type::DynArray(elem));
+                    }
+                    "span" => {
+                        self.uses_pointermath = true;
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynArrSpan { elem: (*elem).clone() },
+                        );
+                        return self.record_expr_ty(span, Type::Span(elem));
+                    }
+                    _ => {
+                        self.error("E0401", format!("unknown dynamic array method '{mname}'"), span);
+                        return Type::Error;
+                    }
+                },
+                Type::Struct(st_sym) => {
+                    if let Some(msig) = self
+                        .structs
+                        .get(&st_sym)
+                        .and_then(|s| s.methods.get(name))
+                        .cloned()
+                    {
+                        if msig.is_mutating && !self.is_mutable_lvalue(base, scopes) {
+                            self.error(
+                                "E0427",
+                                format!(
+                                    "cannot call mutating method '{}' on immutable value",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.note_call(FnKey::Method(st_sym, *name), span, scopes);
+                        if msig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &msig.params, span, scopes);
+                        }
+                        self.check_call_args(&msig.params, args, span, scopes);
+                        return self.record_expr_ty(span, msig.ret);
+                    }
+                    // Check extension methods on this struct
+                    if let Some(esig) = self.ext_methods.get(&(base_ty.clone(), *name)).cloned() {
+                        if esig.is_mutating && !self.is_mutable_lvalue(base, scopes) {
+                            self.error(
+                                "E0427",
+                                format!(
+                                    "cannot call mutating extension method '{}' on immutable value",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.note_call(FnKey::ExtMethod(base_ty.clone(), *name), span, scopes);
+                        if esig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &esig.params, span, scopes);
+                        }
+                        self.check_call_args(&esig.params, args, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::ExtMethod {
+                                mangled_name: esig.mangled_name,
+                                is_realtime: esig.is_realtime,
+                            },
+                        );
+                        return self.record_expr_ty(span, esig.ret);
+                    }
+                    self.error(
+                        "E0401",
+                        format!("unknown method '{}'", self.interner.resolve(*name)),
+                        span,
+                    );
+                    return Type::Error;
+                }
+                Type::StructMono { base: st_sym, args: cargs, .. } => {
+                    if let Some(msig) = self
+                        .structs
+                        .get(&st_sym)
+                        .and_then(|s| s.methods.get(name))
+                        .cloned()
+                    {
+                        if msig.is_mutating && !self.is_mutable_lvalue(base, scopes) {
+                            self.error(
+                                "E0427",
+                                format!(
+                                    "cannot call mutating method '{}' on immutable value",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.note_call(
+                            FnKey::MonoMethod {
+                                base: st_sym,
+                                method: *name,
+                                args: cargs.clone(),
+                            },
+                            span,
+                            scopes,
+                        );
+                        let (iparams, iret) =
+                            self.instantiate_mono_method(st_sym, *name, cargs.clone());
+                        if msig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &iparams, span, scopes);
+                        }
+                        self.check_call_args(&iparams, args, span, scopes);
+                        return self.record_expr_ty(span, iret);
+                    }
+                    if let Some(esig) = self.ext_methods.get(&(base_ty.clone(), *name)).cloned() {
+                        if esig.is_mutating && !self.is_mutable_lvalue(base, scopes) {
+                            self.error(
+                                "E0427",
+                                format!(
+                                    "cannot call mutating extension method '{}' on immutable value",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.note_call(FnKey::ExtMethod(base_ty.clone(), *name), span, scopes);
+                        if esig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &esig.params, span, scopes);
+                        }
+                        self.check_call_args(&esig.params, args, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::ExtMethod {
+                                mangled_name: esig.mangled_name,
+                                is_realtime: esig.is_realtime,
+                            },
+                        );
+                        return self.record_expr_ty(span, esig.ret);
+                    }
+                    self.error(
+                        "E0401",
+                        format!("unknown method '{}'", self.interner.resolve(*name)),
+                        span,
+                    );
+                    return Type::Error;
+                }
+                Type::StructParam { base: st_sym, .. } => {
+                    // Template context (e.g. generic function body checked
+                    // before monomorphization): validate against the
+                    // template signature; concrete instantiation happens
+                    // when the enclosing generic is instantiated.
+                    if let Some(msig) = self
+                        .structs
+                        .get(&st_sym)
+                        .and_then(|s| s.methods.get(name))
+                        .cloned()
+                    {
+                        if msig.is_mutating && !self.is_mutable_lvalue(base, scopes) {
+                            self.error(
+                                "E0427",
+                                format!(
+                                    "cannot call mutating method '{}' on immutable value",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.note_call(FnKey::Method(st_sym, *name), span, scopes);
+                        if msig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &msig.params, span, scopes);
+                        }
+                        self.check_call_args(&msig.params, args, span, scopes);
+                        return self.record_expr_ty(span, msig.ret);
+                    }
+                    self.error(
+                        "E0401",
+                        format!("unknown method '{}'", self.interner.resolve(*name)),
+                        span,
+                    );
+                    return Type::Error;
+                }
+                Type::DynInterface(isym) => {
+                    if let Some(im) = self
+                        .interfaces
+                        .get(&isym)
+                        .and_then(|i| i.methods.iter().find(|m| m.name == *name))
+                        .cloned()
+                    {
+                        // L4: calling non-@realtime dyn interface method inside @realtime fn -> E0301
+                        if self.current_is_realtime && !im.is_realtime {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "dyn interface method '{}' is not marked @realtime",
+                                    self.interner.resolve(*name)
+                                ),
+                                span,
+                            );
+                        }
+                        self.add_effect(EffectSet::VIRTUAL_CALL);
+                        self.note_unknown_call(span, scopes);
+                        if im.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &im.params, span, scopes);
+                        }
+                        self.check_call_args(&im.params, args, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::DynMethod {
+                                iface: isym,
+                                method: *name,
+                                is_realtime: im.is_realtime,
+                            },
+                        );
+                        return self.record_expr_ty(span, im.ret);
+                    }
+                    self.error(
+                        "E0401",
+                        format!("unknown interface method '{}'", self.interner.resolve(*name)),
+                        span,
+                    );
+                    return Type::Error;
+                }
+                Type::GenericParam {
+                    constraint: Some(csym),
+                    ..
+                } => {
+                    if let Some(im) = self
+                        .interfaces
+                        .get(&csym)
+                        .and_then(|i| i.methods.iter().find(|m| m.name == *name))
+                        .cloned()
+                    {
+                        if im.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &im.params, span, scopes);
+                        }
+                        self.check_call_args(&im.params, args, span, scopes);
+                        return self.record_expr_ty(span, im.ret);
+                    }
+                    self.error(
+                        "E0419",
+                        format!(
+                            "method '{}' not found on generic constraint '{}'",
+                            self.interner.resolve(*name),
+                            self.interner.resolve(csym)
+                        ),
+                        span,
+                    );
+                    return Type::Error;
+                }
+                Type::Error => return Type::Error,
+                _ => {
+                    self.error("E0401", "method call on non-struct/interface type", span);
+                    return Type::Error;
+                }
+            }
+        }
+
+        // 3. Builtin functions: some, bitcast, fma, copy, idiv
+        if let Expr::Ident { name, .. } = callee {
+            match self.interner.resolve(*name) {
+                "some" => {
+                    if args.len() != 1 {
+                        self.error("E0403", "some() expects 1 argument", span);
+                        return Type::Error;
+                    }
+                    let inner = self.infer_expr(&args[0].value, scopes);
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::BuiltinSome {
+                            inner: inner.clone(),
+                        },
+                    );
+                    return self.record_expr_ty(span, Type::Optional(Box::new(inner)));
+                }
+                "bitcast" => {
+                    if generics.len() != 1 || args.len() != 1 {
+                        self.error("E0423", "bitcast<T>(x) expects 1 type arg and 1 value arg", span);
+                        return Type::Error;
+                    }
+                    let dst = self.resolve_type(&generics[0]);
+                    let src = self.infer_expr(&args[0].value, scopes);
+                    let valid = matches!(
+                        (&dst, &src),
+                        (Type::U32, Type::F32)
+                            | (Type::F32, Type::U32)
+                            | (Type::U64, Type::F64)
+                            | (Type::F64, Type::U64)
+                    );
+                    if !valid {
+                        self.error(
+                            "E0423",
+                            format!("unsupported bitcast from '{src}' to '{dst}'"),
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                    let pair = (dst.clone(), src.clone());
+                    if !self.bitcasts.contains(&pair) {
+                        self.bitcasts.push(pair);
+                    }
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::BuiltinBitcast {
+                            dst: dst.clone(),
+                            src,
+                        },
+                    );
+                    return self.record_expr_ty(span, dst);
+                }
+                "fma" => {
+                    // Default target is -CfSSE42; AVX2 is required for FMA3 -> E0413
+                    self.error(
+                        "E0413",
+                        "fma() requires AVX2/FMA3 target (-CfAVX2); not available on SSE4.2",
+                        span,
+                    );
+                    return Type::Error;
+                }
+                "copy" => {
+                    if args.len() != 2 {
+                        self.error("E0403", "copy(&dst, src) expects 2 arguments", span);
+                        return Type::Error;
+                    }
+                    let dst_ty = match &args[0].value {
+                        Expr::Unary {
+                            op: UnOp::Addr,
+                            operand,
+                            span: asp,
+                        } => {
+                            if !self.is_mutable_lvalue(operand, scopes) {
+                                self.error("E0429", "copy() destination must be a mutable lvalue", *asp);
+                            }
+                            self.infer_expr(operand, scopes)
+                        }
+                        _ => {
+                            self.error("E0429", "copy() destination requires '&'", args[0].span);
+                            return Type::Error;
+                        }
+                    };
+                    let src_ty = self.infer_expr(&args[1].value, scopes);
+                    if dst_ty != Type::Error && src_ty != Type::Error && dst_ty != src_ty {
+                        self.error(
+                            "E0423",
+                            format!("copy() type mismatch: '{dst_ty}' vs '{src_ty}'"),
+                            span,
+                        );
+                    }
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinCopy);
+                    return self.record_expr_ty(span, Type::Unit);
+                }
+                "idiv" => {
+                    if args.len() != 2 {
+                        self.error("E0403", "idiv(a, b) expects 2 arguments", span);
+                        return Type::Error;
+                    }
+                    let tl = self.infer_expr(&args[0].value, scopes);
+                    let tr = self.infer_expr(&args[1].value, scopes);
+                    if !tl.is_int() || tl != tr {
+                        self.error("E0403", "idiv() requires matching integer operands", span);
+                        return Type::Error;
+                    }
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinIdiv);
+                    return self.record_expr_ty(span, tl);
+                }
+                "thread_id" => {
+                    if !args.is_empty() {
+                        self.error("E0403", "thread_id() expects 0 arguments", span);
+                        return Type::Error;
+                    }
+                    self.call_targets
+                        .insert((span.lo, span.hi), CallTarget::BuiltinThreadId);
+                    return self.record_expr_ty(span, Type::U64);
+                }
+                "rt_trap" => {
+                    if !args.is_empty() {
+                        self.error("E0403", "rt_trap() expects 0 arguments", span);
+                        return Type::Error;
+                    }
+                    self.call_targets
+                        .insert((span.lo, span.hi), CallTarget::BuiltinRtTrap);
+                    return self.record_expr_ty(span, Type::Unit);
+                }
+                "Arena" => {
+                    if args.len() != 1 {
+                        self.error("E0403", "Arena(buf) expects 1 Span<u8> argument", span);
+                        return Type::Error;
+                    }
+                    self.check_expr(&args[0].value, &Type::Span(Box::new(Type::U8)), scopes);
+                    self.uses_pointermath = true;
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaInit);
+                    return self.record_expr_ty(span, Type::Arena);
+                }
+                "span_from_raw" => {
+                    if !self.in_unsafe {
+                        self.error("E0437", "span_from_raw() requires an unsafe block", span);
+                    }
+                    if args.len() != 2 {
+                        self.error("E0403", "span_from_raw(ptr, len) expects 2 arguments", span);
+                        return Type::Error;
+                    }
+                    let pt = self.infer_expr(&args[0].value, scopes);
+                    self.check_expr(&args[1].value, &Type::I32, scopes);
+                    let elem = match pt {
+                        Type::Ptr(e) | Type::MutPtr(e) => *e,
+                        _ => {
+                            self.error("E0403", "span_from_raw() expects Ptr<T> or MutPtr<T>", span);
+                            return Type::Error;
+                        }
+                    };
+                    self.uses_pointermath = true;
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::SpanFromRaw { elem: elem.clone() },
+                    );
+                    return self.record_expr_ty(span, Type::Span(Box::new(elem)));
+                }
+                "min" | "max" => {
+                    let is_min = self.interner.resolve(*name) == "min";
+                    if args.len() != 2 {
+                        self.error("E0403", "min/max expects 2 arguments", span);
+                        return Type::Error;
+                    }
+                    let t1 = self.infer_expr(&args[0].value, scopes);
+                    self.check_expr(&args[1].value, &t1, scopes);
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        if is_min {
+                            CallTarget::BuiltinMin
+                        } else {
+                            CallTarget::BuiltinMax
+                        },
+                    );
+                    return self.record_expr_ty(span, t1);
+                }
+                "clamp" => {
+                    if args.len() != 3 {
+                        self.error("E0403", "clamp(x, lo, hi) expects 3 arguments", span);
+                        return Type::Error;
+                    }
+                    let t1 = self.infer_expr(&args[0].value, scopes);
+                    self.check_expr(&args[1].value, &t1, scopes);
+                    self.check_expr(&args[2].value, &t1, scopes);
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinClamp);
+                    return self.record_expr_ty(span, t1);
+                }
+                "enable_ftz_daz" => {
+                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinEnableFtzDaz);
+                    return self.record_expr_ty(span, Type::Unit);
+                }
+                "print" | "println" => {
+                    let newline = self.interner.resolve(*name) == "println";
+                    self.add_effect(EffectSet::IO);
+                    for arg in args {
+                        let aty = self.infer_expr(&arg.value, scopes);
+                        if aty != Type::Error
+                            && aty != Type::String
+                            && aty != Type::Bool
+                            && !aty.is_numeric()
+                            && !matches!(aty, Type::IntLiteral | Type::FloatLiteral)
+                        {
+                            self.error(
+                                "E0403",
+                                "print/println supports String, bool, and numeric arguments",
+                                arg.span,
+                            );
+                        }
+                    }
+                    self.call_targets.insert(
+                        (span.lo, span.hi),
+                        CallTarget::BuiltinPrint { newline },
+                    );
+                    return self.record_expr_ty(span, Type::Unit);
+                }
+                _ => {
+                    // Check if callee is a local/param FuncPtr variable!
+                    if let Some(info) = self.lookup_var(*name, scopes).cloned() {
+                        if let Type::FuncPtr {
+                            is_realtime,
+                            params,
+                            ret,
+                        } = info.ty
+                        {
+                            if self.current_is_realtime && !is_realtime {
+                                self.error(
+                                    "E0301",
+                                    "cannot call non-@realtime function pointer in @realtime function",
+                                    span,
+                                );
+                            }
+                            if args.len() != params.len() {
+                                self.error("E0403", "function pointer argument count mismatch", span);
+                            } else {
+                                for (arg, pt) in args.iter().zip(params.iter()) {
+                                    self.check_expr(&arg.value, pt, scopes);
+                                }
+                            }
+                            self.note_unknown_call(span, scopes);
+                            self.call_targets.insert(
+                                (span.lo, span.hi),
+                                CallTarget::FnPtrCall { is_realtime },
+                            );
+                            return self.record_expr_ty(span, *ret);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Free function call (overload resolution + generic monomorphization)
+        let fn_name = match callee {
+            Expr::Ident { name, .. } => *name,
+            _ => {
+                self.error("E0403", "callee must be a function name", span);
+                return Type::Error;
+            }
+        };
+        let cands = match self.func_by_name.get(&fn_name).cloned() {
+            Some(c) => c,
+            None => {
+                // Check imported public functions (unqualified)
+                for imp in self.ctx.imports.values() {
+                    if let Some(ifunc) = imp.pub_funcs.get(&fn_name).cloned() {
+                        self.add_effect(ifunc.effects);
+                        self.check_call_args(&ifunc.params, args, span, scopes);
+                        self.call_targets.insert(
+                            (span.lo, span.hi),
+                            CallTarget::Free {
+                                mangled_name: ifunc.mangled_name,
+                                is_realtime: ifunc.is_realtime,
+                            },
+                        );
+                        return self.record_expr_ty(span, ifunc.ret);
+                    }
+                    if imp.priv_names.contains(&fn_name) {
+                        self.error(
+                            "E0442",
+                            format!(
+                                "function '{}' in unit '{}' is private",
+                                self.interner.resolve(fn_name),
+                                imp.name
+                            ),
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                }
+                self.error(
+                    "E0401",
+                    format!("undefined function '{}'", self.interner.resolve(fn_name)),
+                    span,
+                );
+                return Type::Error;
+            }
+        };
+
+        let explicit_generics: Vec<Type> = generics.iter().map(|g| self.resolve_type(g)).collect();
+
+        // Single non-generic candidate fast path (allows contextual literal checking)
+        if cands.len() == 1
+            && self.func_sigs[cands[0]].gen_order.is_empty()
+            && explicit_generics.is_empty()
+        {
+            let fid = cands[0];
+            let sig = self.func_sigs[fid].clone();
+            self.note_call(FnKey::Free(fid), span, scopes);
+            self.check_call_args(&sig.params, args, span, scopes);
+            self.call_targets.insert(
+                (span.lo, span.hi),
+                CallTarget::Free {
+                    mangled_name: sig.mangled_name.clone(),
+                    is_realtime: sig.is_realtime,
+                },
+            );
+            return self.record_expr_ty(span, sig.ret);
+        }
+
+        // Infer argument types for overload / generic unification
+        let arg_tys: Vec<Type> = args
+            .iter()
+            .map(|a| match &a.value {
+                Expr::Unary {
+                    op: UnOp::Addr,
+                    operand,
+                    ..
+                } => self.infer_expr(operand, scopes),
+                e => self.infer_expr(e, scopes),
+            })
+            .collect();
+
+        // Step 1: non-generic exact match (only if no explicit generics)
+        if explicit_generics.is_empty() {
+            let mut non_gen_matches = Vec::new();
+            for &fid in &cands {
+                let sig = &self.func_sigs[fid];
+                if !sig.gen_order.is_empty() || sig.params.len() != arg_tys.len() {
+                    continue;
+                }
+                let ok = arg_tys
+                    .iter()
+                    .zip(sig.params.iter())
+                    .all(|(at, (_, _, pt))| Self::arg_matches_param(at, pt));
+                if ok {
+                    non_gen_matches.push(fid);
+                }
+            }
+            if non_gen_matches.len() == 1 {
+                let fid = non_gen_matches[0];
+                let sig = self.func_sigs[fid].clone();
+                self.note_call(FnKey::Free(fid), span, scopes);
+                self.check_call_args(&sig.params, args, span, scopes);
+                self.call_targets.insert(
+                    (span.lo, span.hi),
+                    CallTarget::Free {
+                        mangled_name: sig.mangled_name.clone(),
+                        is_realtime: sig.is_realtime,
+                    },
+                );
+                return self.record_expr_ty(span, sig.ret);
+            } else if non_gen_matches.len() > 1 {
+                self.error(
+                    "E0420",
+                    format!("ambiguous overload call to '{}'", self.interner.resolve(fn_name)),
+                    span,
+                );
+                return Type::Error;
+            }
+        }
+
+        // Step 2: generic candidates (type and/or const generics)
+        let mut gen_matches: Vec<(FuncId, Vec<Type>)> = Vec::new();
+        for &fid in &cands {
+            let sig = self.func_sigs[fid].clone();
+            if sig.gen_order.is_empty() || sig.params.len() != arg_tys.len() {
+                continue;
+            }
+            if !explicit_generics.is_empty() && explicit_generics.len() != sig.gen_order.len() {
+                continue;
+            }
+            let const_names: HashSet<Sym> =
+                sig.const_generics.iter().map(|(n, _)| *n).collect();
+            let mut subst: HashMap<Sym, Type> = HashMap::new();
+            let mut cmap: HashMap<Sym, u32> = HashMap::new();
+            let mut bad_explicit = false;
+            if !explicit_generics.is_empty() {
+                for (gname, gt) in sig.gen_order.iter().zip(explicit_generics.iter()) {
+                    if const_names.contains(gname) {
+                        match gt {
+                            Type::ConstValue(v) if *v >= 1 => {
+                                cmap.insert(*gname, *v);
+                            }
+                            _ => {
+                                self.error(
+                                    "E0452",
+                                    "const generic argument must be a positive integer literal",
+                                    span,
+                                );
+                                bad_explicit = true;
+                            }
+                        }
+                    } else {
+                        if matches!(gt, Type::ConstValue(_)) {
+                            self.error(
+                                "E0452",
+                                "type generic argument must be a type, not an integer literal",
+                                span,
+                            );
+                            bad_explicit = true;
+                        } else {
+                            subst.insert(*gname, gt.clone());
+                        }
+                    }
+                }
+                if bad_explicit {
+                    return Type::Error;
+                }
+            }
+            let mut ok = true;
+            for (at, (_, _, pt)) in arg_tys.iter().zip(sig.params.iter()) {
+                let pt2 = pt.substitute_consts(&cmap);
+                if !Self::unify_param(&pt2, at, &mut subst) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && subst.len() == sig.generics.len() && cmap.len() == sig.const_generics.len() {
+                let resolved_args: Vec<Type> = sig
+                    .gen_order
+                    .iter()
+                    .map(|gname| {
+                        if let Some(v) = cmap.get(gname) {
+                            Type::ConstValue(*v)
+                        } else {
+                            subst[gname].clone()
+                        }
+                    })
+                    .collect();
+                gen_matches.push((fid, resolved_args));
+            }
+        }
+        if gen_matches.is_empty() && explicit_generics.is_empty() {
+            for &fid in &cands {
+                let sig = &self.func_sigs[fid];
+                if !sig.const_generics.is_empty() && sig.params.len() == arg_tys.len() {
+                    self.error(
+                        "E0452",
+                        format!(
+                            "call to '{}' requires explicit const generic arguments (e.g. {}::<4>(...))",
+                            self.interner.resolve(fn_name),
+                            self.interner.resolve(fn_name)
+                        ),
+                        span,
+                    );
+                    return Type::Error;
+                }
+            }
+        }
+
+        if gen_matches.len() == 1 {
+            let (fid, type_args) = gen_matches.pop().unwrap();
+            let sig = self.func_sigs[fid].clone();
+            let type_only_args: Vec<Type> = sig
+                .gen_order
+                .iter()
+                .zip(type_args.iter())
+                .filter(|(gname, _)| {
+                    !sig.const_generics.iter().any(|(cn, _)| cn == *gname)
+                })
+                .map(|(_, t)| t.clone())
+                .collect();
+            let const_only_map: HashMap<Sym, u32> = sig
+                .gen_order
+                .iter()
+                .zip(type_args.iter())
+                .filter_map(|(gname, t)| match t {
+                    Type::ConstValue(v) => Some((*gname, *v)),
+                    _ => None,
+                })
+                .collect();
+            // Check generic constraints (E0419)
+            for ((_, constraint), concrete) in sig.generics.iter().zip(type_only_args.iter()) {
+                if !self.satisfies_constraint(concrete, *constraint) {
+                    self.error(
+                        "E0419",
+                        format!("type '{concrete}' does not satisfy generic constraint"),
+                        span,
+                    );
+                    return Type::Error;
+                }
+            }
+
+            let mut subst = HashMap::new();
+            for ((gname, _), concrete) in sig.generics.iter().zip(type_only_args.iter()) {
+                subst.insert(*gname, concrete.clone());
+            }
+            let inst_params: Vec<(Sym, Passing, Type)> = sig
+                .params
+                .iter()
+                .map(|(n, p, t)| {
+                    (
+                        *n,
+                        *p,
+                        t.substitute(&subst).substitute_consts(&const_only_map),
+                    )
+                })
+                .collect();
+            let inst_ret = sig
+                .ret
+                .substitute(&subst)
+                .substitute_consts(&const_only_map);
+
+            // C6: check call args with concrete substituted types (triggers E0405 if > 64B)
+            self.check_call_args(&inst_params, args, span, scopes);
+
+            // Monomorphize & cache
+            let mono_idx = self.instantiate_mono(fid, type_args.clone(), inst_params, inst_ret.clone());
+            let mangled_name = self.mono_instances[mono_idx].mangled_name.clone();
+            let is_rt = self.mono_instances[mono_idx].is_realtime;
+            self.note_call(FnKey::Mono(fid, type_args.clone()), span, scopes);
+            self.call_targets.insert(
+                (span.lo, span.hi),
+                CallTarget::Free {
+                    mangled_name,
+                    is_realtime: is_rt,
+                },
+            );
+            return self.record_expr_ty(span, inst_ret);
+        } else if gen_matches.len() > 1 {
+            self.error(
+                "E0420",
+                format!("ambiguous generic call to '{}'", self.interner.resolve(fn_name)),
+                span,
+            );
+            return Type::Error;
+        }
+
+        self.error(
+            "E0403",
+            format!("no matching overload for '{}'", self.interner.resolve(fn_name)),
+            span,
+        );
+        Type::Error
+    }
+
+    fn instantiate_mono(
+        &mut self,
+        fid: FuncId,
+        type_args: Vec<Type>,
+        params: Vec<(Sym, Passing, Type)>,
+        ret: Type,
+    ) -> usize {
+        let key = (fid, type_args.clone());
+        if let Some(&idx) = self.mono_map.get(&key) {
+            return idx;
+        }
+        let sig = self.func_sigs[fid].clone();
+        let base = mangle_pascal_ident(self.interner.resolve(sig.name));
+        let codes: Vec<String> = type_args
+            .iter()
+            .map(|t| t.mangle_code(self.interner))
+            .collect();
+        let mangled_name = format!("{base}__g{}", codes.join("_"));
+        let idx = self.mono_instances.len();
+        self.mono_instances.push(MonoInstance {
+            func_id: fid,
+            type_args: type_args.clone(),
+            mangled_name,
+            params,
+            ret,
+            is_realtime: sig.is_realtime,
+            is_inline: sig.is_inline,
+        });
+        self.mono_map.insert(key, idx);
+
+        let fn_key = FnKey::Mono(fid, type_args.clone());
+        self.fn_spans.insert(fn_key.clone(), sig.span);
+        if sig.is_realtime {
+            self.rt_funcs.insert(fn_key);
+        }
+        if let Some(body) = self.func_bodies.get(&fid).cloned() {
+            self.check_func_body(fid, &body, Some(type_args));
+        }
+        idx
+    }
+
+    fn arg_matches_param(arg: &Type, param: &Type) -> bool {
+        if *arg == Type::Error || *param == Type::Error {
+            return true;
+        }
+        if arg == param {
+            return true;
+        }
+        if *arg == Type::IntLiteral && (param.is_int() || param.is_float()) {
+            return true;
+        }
+        if *arg == Type::FloatLiteral && param.is_float() {
+            return true;
+        }
+        false
+    }
+
+    fn unify_param(param: &Type, arg: &Type, subst: &mut HashMap<Sym, Type>) -> bool {
+        if *arg == Type::Error {
+            return true;
+        }
+        match param {
+            Type::GenericParam { name, .. } => {
+                if let Some(existing) = subst.get(name) {
+                    Self::arg_matches_param(arg, existing)
+                } else if !matches!(arg, Type::IntLiteral | Type::FloatLiteral) {
+                    subst.insert(*name, arg.clone());
+                    true
+                } else {
+                    false
+                }
+            }
+            Type::Array { elem: pe, len: pl } => {
+                if let Type::Array { elem: ae, len: al } = arg {
+                    pl == al && Self::unify_param(pe, ae, subst)
+                } else {
+                    false
+                }
+            }
+            _ => Self::arg_matches_param(arg, param),
+        }
+    }
+
+    fn check_call_args(
+        &mut self,
+        params: &[(Sym, Passing, Type)],
+        args: &[Arg],
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        if args.len() != params.len() {
+            self.error(
+                "E0403",
+                format!("expected {} arguments, found {}", params.len(), args.len()),
+                span,
+            );
+            return;
+        }
+        self.check_inout_aliasing(params, args, scopes);
+        for (arg, (_, passing, pty)) in args.iter().zip(params.iter()) {
+            match passing {
+                Passing::InOut => match &arg.value {
+                    Expr::Unary {
+                        op: UnOp::Addr,
+                        operand,
+                        span: addr_sp,
+                    } => {
+                        if !self.is_mutable_lvalue(operand, scopes) {
+                            self.error(
+                                "E0429",
+                                "inout argument '&' requires a mutable lvalue",
+                                *addr_sp,
+                            );
+                        }
+                        // Passing a backing store '&' while a borrow of it is
+                        // live lets the callee mutate under the borrow.
+                        let backing = self.root_and_decl(operand, scopes);
+                        self.check_borrow_mutation(backing, *addr_sp, scopes);
+                        self.check_match_mutation(backing, *addr_sp, scopes);
+                        self.check_expr(operand, pty, scopes);
+                    }
+                    _ => {
+                        self.error(
+                            "E0429",
+                            "inout parameter requires '&' at call site",
+                            arg.span,
+                        );
+                        self.check_expr(&arg.value, pty, scopes);
+                    }
+                },
+                Passing::Const => {
+                    self.check_expr(&arg.value, pty, scopes);
+                }
+                Passing::Value => {
+                    self.check_expr(&arg.value, pty, scopes);
+                    self.check_copy_size(pty, "E0405", arg.span);
+                }
+            }
+        }
+    }
+}
+
+/// Collect every `Ident` use (name, lo offset) in a block, not descending
+/// into `fn` literals (they cannot capture, so their uses are their own).
+fn collect_ident_uses_block(blk: &Block, out: &mut Vec<(Sym, u32)>) {
+    for stmt in &blk.stmts {
+        collect_ident_uses_stmt(stmt, out);
+    }
+}
+
+fn collect_ident_uses_stmt(stmt: &Stmt, out: &mut Vec<(Sym, u32)>) {
+    match stmt {
+        Stmt::Let { init, .. } | Stmt::Var { init, .. } => {
+            if let Some(e) = init {
+                collect_ident_uses_expr(e, out);
+            }
+        }
+        Stmt::Assign { lhs, rhs, .. } => {
+            collect_ident_uses_expr(lhs, out);
+            collect_ident_uses_expr(rhs, out);
+        }
+        Stmt::Expr { expr, .. } => collect_ident_uses_expr(expr, out),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_ident_uses_expr(cond, out);
+            collect_ident_uses_block(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_ident_uses_stmt(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_ident_uses_expr(cond, out);
+            collect_ident_uses_block(body, out);
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_ident_uses_expr(iter, out);
+            collect_ident_uses_block(body, out);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_ident_uses_expr(scrutinee, out);
+            for arm in arms {
+                collect_ident_uses_block(&arm.body, out);
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value {
+                collect_ident_uses_expr(e, out);
+            }
+        }
+        Stmt::Block(b) | Stmt::Unsafe { body: b, .. } => collect_ident_uses_block(b, out),
+        Stmt::Defer { expr, .. } => collect_ident_uses_expr(expr, out),
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pas { .. } | Stmt::Error(_) => {}
+    }
+}
+
+fn collect_ident_uses_expr(expr: &Expr, out: &mut Vec<(Sym, u32)>) {
+    match expr {
+        Expr::Ident { name, span } => out.push((*name, span.lo)),
+        Expr::FnLit { .. } => {}
+        Expr::Unary { operand, .. } => collect_ident_uses_expr(operand, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_ident_uses_expr(lhs, out);
+            collect_ident_uses_expr(rhs, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_ident_uses_expr(callee, out);
+            for a in args {
+                collect_ident_uses_expr(&a.value, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_ident_uses_expr(base, out);
+            collect_ident_uses_expr(index, out);
+        }
+        Expr::Member { base, .. } => collect_ident_uses_expr(base, out),
+        Expr::Range { start, end, .. } => {
+            collect_ident_uses_expr(start, out);
+            collect_ident_uses_expr(end, out);
+        }
+        Expr::ArrayLit { elems, .. } => {
+            for e in elems {
+                collect_ident_uses_expr(e, out);
+            }
+        }
+        Expr::Cast { expr, .. } => collect_ident_uses_expr(expr, out),
+        Expr::Unwrap { operand, .. } => collect_ident_uses_expr(operand, out),
+        Expr::StrInterp { parts, .. } => {
+            for p in parts {
+                if let StrInterpPart::Expr { expr, .. } = p {
+                    collect_ident_uses_expr(expr, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}

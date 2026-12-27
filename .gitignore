@@ -1,0 +1,30 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Pawift build artifacts
+.pawift/
+**/.pawift/
+
+# Pawift single-file build outputs (extensionless binaries next to sources)
+examples/ex[0-9][0-9]_*
+!examples/*.sw
+!examples/ex07_multiunit/
+!examples/ex08_strings/
+!examples/ex10_math_dsp/
+!examples/ex11_topaz_features/
+
+# Free Pascal build artifacts
+*.ppu
+*.o
+*.a
+*.compiled
+
+# VS Code extension build output
+*.vsix
+
+# OS / editor noise
+.DS_Store
+.vscode/
+*.swp
+*~

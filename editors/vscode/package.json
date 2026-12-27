@@ -1,0 +1,114 @@
+{
+  "name": "pawift",
+  "displayName": "Pawift Language Support",
+  "description": "Syntax highlighting, snippets, and Run/Build/Check commands for the Pawift (.sw) programming language.",
+  "version": "0.1.0",
+  "publisher": "pawift-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "onLanguage:pawift",
+    "onCommand:pawift.runFile",
+    "onCommand:pawift.buildFile",
+    "onCommand:pawift.buildRelease",
+    "onCommand:pawift.checkFile"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "pawift",
+        "aliases": [
+          "Pawift",
+          "pawift"
+        ],
+        "extensions": [
+          ".sw"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pawift",
+        "scopeName": "source.pawift",
+        "path": "./syntaxes/pawift.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "pawift",
+        "path": "./snippets/pawift.json"
+      }
+    ],
+    "configuration": {
+      "title": "Pawift",
+      "properties": {
+        "pawift.executablePath": {
+          "type": "string",
+          "default": "pawift",
+          "description": "Path to the pawift compiler executable."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "pawift.runFile",
+        "title": "Pawift: Run Current File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "pawift.buildFile",
+        "title": "Pawift: Build Current File (Debug)"
+      },
+      {
+        "command": "pawift.buildRelease",
+        "title": "Pawift: Build Current File (Release)"
+      },
+      {
+        "command": "pawift.checkFile",
+        "title": "Pawift: Check Current File"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == pawift",
+          "command": "pawift.runFile",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "resourceLangId == pawift",
+          "command": "pawift.runFile",
+          "group": "pawift@1"
+        },
+        {
+          "when": "resourceLangId == pawift",
+          "command": "pawift.buildFile",
+          "group": "pawift@2"
+        },
+        {
+          "when": "resourceLangId == pawift",
+          "command": "pawift.checkFile",
+          "group": "pawift@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "pawift.runFile",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n",
+        "when": "editorLangId == pawift"
+      }
+    ]
+  }
+}
