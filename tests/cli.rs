@@ -212,3 +212,30 @@ fn cli_install_and_path_resolution_priority() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_run_bare_relative_filename() {
+    let tmp = std::env::temp_dir().join("pawift_cli_bare_relative_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(
+        tmp.join("main.sw"),
+        "func main() -> i32 { return 0; }\n",
+    )
+    .unwrap();
+
+    // Regression: `pawift run main.sw` (no directory component) used to
+    // panic because the output binary path was a bare filename.
+    let run = Command::new(pawift_bin())
+        .args(["run", "main.sw"])
+        .current_dir(&tmp)
+        .output()
+        .expect("failed to run pawift run");
+    assert!(
+        run.status.success(),
+        "run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(tmp.join("main").exists(), "expected built binary next to main.sw");
+}

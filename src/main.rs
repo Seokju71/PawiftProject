@@ -110,13 +110,24 @@ fn load_project_config(dir: &Path) -> Option<ProjectConfig> {
     })
 }
 
+/// Normalize a bare filename (`main.sw`, whose `parent()` is `Some("")`)
+/// to `./main.sw` so downstream `parent().join(...)` produces a path with
+/// a directory component (FPC `-o` output placement and `Command::new`
+/// both misbehave on bare filenames).
+fn with_parent_dir(p: PathBuf) -> PathBuf {
+    match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => p,
+        _ => PathBuf::from(".").join(p),
+    }
+}
+
 fn resolve_entry(explicit: Option<PathBuf>) -> (PathBuf, Option<ProjectConfig>) {
     if let Some(p) = explicit {
-        return (p, None);
+        return (with_parent_dir(p), None);
     }
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if let Some(cfg) = load_project_config(&cwd) {
-        let entry = cfg.entry.clone();
+        let entry = with_parent_dir(cfg.entry.clone());
         return (entry, Some(cfg));
     }
     eprintln!("error: no input file specified and no pawift.toml found in current directory");

@@ -23,7 +23,7 @@ Swift 스타일의 간결한 문법을 **Free Pascal 네이티브 바이너리**
 make build      # 디버그 컴파일러 (target/debug/pawift)
 make release    # 릴리스 컴파일러 (target/release/pawift)
 make install    # ~/.pawift 에 설치 (PREFIX=<dir> 로 변경 가능)
-make test       # 전체 테스트 스위트 (cargo test, 157개)
+make test       # 전체 테스트 스위트 (cargo test, 158개)
 make examples   # examples/ 샘플 실행
 ```
 
@@ -96,6 +96,6 @@ doc/        MANUAL.md · Pawift-AI-SPEC.md · STATUS.md
 
 ## 상태
 
-- 테스트 **157개 통과**, FPC 3.2.2 / 3.2.4 양쪽에서 경고 0 확인 (Linux).
+- 테스트 **158개 통과**, FPC 3.2.2 / 3.2.4 양쪽에서 경고 0 확인 (Linux).
 - macOS Intel은 CI(`macos-13`) 정의까지 완료됐으나 이 저장소는 아직 git에 올라가지 않아 실기 검증은 첫 CI 실행에서 이뤄집니다.
 - 버전: `0.1.0` (목적 범위 내 완성도 ~90–95%로 평가; 상세는 [doc/STATUS.md](doc/STATUS.md) 참조)
