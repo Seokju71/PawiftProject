@@ -157,7 +157,7 @@ fn cli_install_and_path_resolution_priority() {
     let app_sw = app_dir.join("use_lib.sw");
     fs::write(
         &app_sw,
-        "module use_lib;\nimport dspmath;\n\nfunc main() -> i32 {\n  if dspmath.magic() == 42 {\n    return 0;\n  }\n  return 1;\n}\n",
+        "module use_lib;\nimport dspmath;\nimport math;\n\nfunc main() -> i32 {\n  if dspmath.magic() == 42 && math.abs_i32(-5) == 5 {\n    return 0;\n  }\n  return 1;\n}\n",
     )
     .unwrap();
 

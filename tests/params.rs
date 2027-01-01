@@ -195,7 +195,7 @@ func main() -> i32 {
 "#,
     )
     .unwrap();
-    let out = compile_project(&bad, &[manifest.join("lib")], false);
+    let out = compile_project(&bad, &[manifest.join("lib/core"), manifest.join("lib/vendor")], false);
     let e0442: Vec<_> = out
         .diags
         .iter()
@@ -226,7 +226,7 @@ func main() -> i32 {
 "#,
     )
     .unwrap();
-    let ok_out = compile_project(&ok, &[manifest.join("lib")], false);
+    let ok_out = compile_project(&ok, &[manifest.join("lib/core"), manifest.join("lib/vendor")], false);
     assert!(
         !ok_out.has_errors(),
         "unexpected diagnostics for opaque method use: {:?}",
@@ -352,7 +352,7 @@ func main() -> i32 { return 0; }
 "#,
     )
     .unwrap();
-    let out = compile_project(&app, &[manifest.join("lib")], false);
+    let out = compile_project(&app, &[manifest.join("lib/core"), manifest.join("lib/vendor")], false);
     assert!(
         out.diags
             .iter()

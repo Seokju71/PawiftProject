@@ -653,6 +653,14 @@ fn resolve_lib_dir() -> Option<PathBuf> {
 fn effective_include_dirs(user_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = user_dirs.to_vec();
     if let Some(lib_dir) = resolve_lib_dir() {
+        // Standard library layout: lib/core (tracked), lib/vendor (third-party
+        // wrappers). Keep the lib root as a legacy/custom-module fallback.
+        for sub in ["core", "vendor"] {
+            let p = lib_dir.join(sub);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
         if !dirs.contains(&lib_dir) {
             dirs.push(lib_dir);
         }

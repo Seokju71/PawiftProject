@@ -408,7 +408,7 @@
 					<key>name</key>
 					<string>support.module.pawift</string>
 					<key>match</key>
-					<string>\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str)\b</string>
+					<string>\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str|raylib)\b</string>
 				</dict>
 			</array>
 		</dict>

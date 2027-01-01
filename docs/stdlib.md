@@ -35,7 +35,9 @@
 - `b"..."`는 `@realtime`에서 힙 할당 없이 정적 바이트 슬라이스(`Span<u8>`)를 제공한다.
 - `FixedStr64`는 64B 스택 버퍼다(아래 `fixed_str` 참조).
 
-## 2. 표준 라이브러리 모듈 (`/lib/`, `-I` 없이 자동 import)
+## 2. 표준 라이브러리 모듈 (`lib/core/`, `-I` 없이 자동 import)
+
+표준 모듈은 `lib/core/`에, 서드파티 C 라이브러리 바인딩은 `lib/vendor/`에 둔다. 두 디렉터리는 모두 자동 import 검색 경로에 포함된다(검색 순서는 [cli-and-build.md](cli-and-build.md) 참조).
 
 - **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_f32`. 파싱 함수는 `Result<T, ParseError>`를 반환한다. 문자열 빌더 `StringBuilder`(`sb_new()`, `sb_from(s)`, `push_byte`, `push_bytes`, `push_str`, `push_i32`, `len`, `is_empty`, `clear`, `build() -> String`)를 포함하며, `[u8]` 백킹으로 `Alloc` effect를 가져 `@realtime`에서 호출하면 `E0301`이다.
 - **`import test;`** (`@cold`): fail-fast 테스트 단언 모듈. `assert_true`, `assert_false`, `assert_eq_bool`, `assert_eq_i32`, `assert_ne_i32`, `assert_eq_f32`, `assert_near_f32(actual, expected, eps)`, `assert_eq_str`, `fail(message)`. 실패 시 진단을 출력하고 `rt_trap()`(종료 코드 1)으로 즉시 중단한다. `pawift test` 또는 `pawift run`에서 종료 코드로 성공/실패를 판정한다. `@realtime`에서 호출하면 `E0301`이다.
@@ -56,7 +58,38 @@
   - `ParamError`는 `invalid_sample_rate`/`invalid_frame_count`/`invalid_cutoff` 열거형이다. 검증은 cold 경계에서 한 번 수행하고, `@realtime` DSP에는 검증된 값만 전달한다.
 - **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`. `IoError`는 `open_failed`/`read_failed`/`write_failed` 열거형이다.
 
-## 3. 수학·동시성 관련 참고
+## 3. 벤더 바인딩 (`lib/vendor/`)
+
+- **`import raylib;`** (`@cold`/Io, raylib 5.x C ABI): 게임·그래픽 라이브러리 raylib 래퍼. `@extern(name: ..., lib: "raylib", cc: cdecl)` + `@effect(io)`로 선언되어 생성 Pascal에 `{$linklib raylib}`가 들어가며, `@realtime`에서 호출하면 `E0301`이다. 시스템에 raylib 개발 라이브러리(`libraylib-dev` 등)가 설치되어 있어야 링크된다.
+  - 타입(C 레이아웃 호환): `Vector2`, `Vector3`, `Vector4`, `Color`, `Rectangle`, `Camera2D`, `Camera3D`, `Texture2D`, `Image`
+  - 상수: `FLAG_*`(윈도 플래그), `LOG_*`, `CAMERA_*`, `MOUSE_BUTTON_*`, `MOUSE_CURSOR_*`, `KEY_*`(문자/숫자/기능/방향/수정 키)
+  - 윈도: `init_window`, `close_window`, `window_should_close`, `is_window_ready`, `is_window_fullscreen`, `is_window_resized`, `toggle_fullscreen`, `set_window_title`, `set_window_size`, `set_window_position`, `set_window_min_size`, `set_config_flags`, `set_exit_key`, `set_target_fps`, `get_fps`, `get_frame_time`, `get_time`, `get_screen_width`, `get_screen_height`, `set_trace_log_level`, `take_screenshot`, 모니터/윈도 위치·DPI 함수
+  - 입력: `is_key_pressed/_repeat/_down/_released`, `get_char_pressed`, `is_mouse_button_pressed/_down/_released`, `get_mouse_position`, `get_mouse_delta`, `get_mouse_wheel_move`, `show_cursor`, `hide_cursor`, `set_mouse_cursor`
+  - 그리기: `begin_drawing`/`end_drawing`, `clear_background`, `begin_mode_2d`/`end_mode_2d`, `begin_mode_3d`/`end_mode_3d`, `draw_pixel`, `draw_line(_v/_ex)`, `draw_circle(_v/_lines/_lines_v)`, `draw_rectangle(_v/_rec/_pro/_lines/_lines_ex/_rounded)`, `draw_triangle(_lines)`, `draw_poly`, 3D `draw_line_3d`/`draw_cube`/`draw_cube_wires`/`draw_sphere`/`draw_grid`, `draw_fps`, `draw_text`, `measure_text`, 텍스처 `load_texture`/`unload_texture`/`is_texture_valid`/`draw_texture(_v/_ex/_rec)`, 이미지 `load_image`/`unload_image`
+  - 색·유틸: `color_to_int`, `color_normalize`, `fade`, `color_brightness`; `set_random_seed`, `get_random_value`; `check_collision_recs`, `check_collision_circles`, `check_collision_point_rec`
+  - 순수 `@realtime` 도우미: `rgba(r, g, b, a)`와 `color_raywhite`, `color_red`, `color_blue` 등 raylib 팔레트 함수
+
+```swift
+import raylib;
+
+func main() -> i32 {
+  raylib.init_window(800, 450, "Pawift + raylib");
+  raylib.set_target_fps(60);
+  let bg: Color = raylib.color_raywhite();
+  let fg: Color = raylib.color_darkgray();
+  while !raylib.window_should_close() {
+    raylib.begin_drawing();
+    raylib.clear_background(bg);
+    raylib.draw_text("Hello, Pawift!", 190, 200, 20, fg);
+    raylib.draw_fps(10, 10);
+    raylib.end_drawing();
+  }
+  raylib.close_window();
+  return 0;
+}
+```
+
+## 4. 수학·동시성 관련 참고
 
 - `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`는 `Numeric` 타입에서 사용 가능한 `@realtime` 빌트인이다.
 - `enable_ftz_daz()`의 플랫폼·런타임 동작은 [runtime-constraints.md](runtime-constraints.md)를 참조한다.

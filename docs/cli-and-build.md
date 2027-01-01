@@ -18,6 +18,8 @@ cargo build --release
   ├── bin/pawift
   ├── runtime/s2p_rt.pas
   └── lib/
+      ├── core/     (표준 라이브러리 모듈)
+      └── vendor/   (서드파티 바인딩)
 ```
 
 옵션:
@@ -32,6 +34,8 @@ cargo build --release
 1. `$PAWIFT_HOME/{runtime,lib}` (`PAWIFT_HOME` 환경변수)
 2. 실행 중인 `pawift` 바이너리 기준 상대 경로 (`<canonicalized current_exe>/../{runtime,lib}`)
 3. 개발 저장소 폴백 (`CARGO_MANIFEST_DIR/{runtime,lib}`)
+
+해석된 `lib/` 아래에서 import는 `lib/core/` → `lib/vendor/` → `lib/`(레거시/사용자 flat 모듈 폴백) 순으로 탐색한다.
 
 ## 3. CLI 명령
 
@@ -56,7 +60,7 @@ cargo build --release
 ### 4.1 규칙
 
 - 파일 stem은 `module <name>;`과 **정확히 일치**해야 한다(불일치/누락 import: `E0443`).
-- `import` 탐색 순서: (1) 진입 파일과 같은 폴더 → (2) `-I <dir>` → (3) 해석된 `lib/` 폴더.
+- `import` 탐색 순서: (1) 진입 파일과 같은 폴더 → (2) `-I <dir>` → (3) 해석된 `lib/core`, `lib/vendor`, `lib/`(폴백).
 - 유닛 간에는 `@pub` 항목만 보인다(비공개 접근: `E0442`).
 - 순환 import는 `E0440`.
 - 비루트 유닛의 `main` 정의는 `E0441`.

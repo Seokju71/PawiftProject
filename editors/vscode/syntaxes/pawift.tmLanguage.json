@@ -268,7 +268,7 @@
       "patterns": [
         {
           "name": "support.module.pawift",
-          "match": "\\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str)\\b"
+          "match": "\\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str|raylib)\\b"
         }
       ]
     }

@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 204개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 207개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 갱신), 로컬 작업 트리 클린.
@@ -32,12 +32,14 @@
 - Phase 1a typed HIR/MIR: `src/ir.rs` 데이터 모델 + `src/lower.rs` 하향, `src/emit.rs`가 IR만 소비(호출 대상·표현식/지역 타입·구조적 타입 별칭·모노 본문·상수 메타데이터 내장).
 - Phase 1b IR 전역 링크: `lower::link_project()`가 교차 유닛 const-generic struct의 모노 타입·생성자·메서드 인스턴스를 정의 유닛으로 귀속하고, 구조적 타입 별칭 전역 소유권과 전이 `uses` 의존을 IR(`local_type_aliases`/`alias_uses`)에 고정. 소비 유닛에서 요청된 모노 인스턴스는 정의 유닛 재검사 시드(`UnitContext` seeds)로 본문까지 생성. `multiunit.rs`의 `alias_provider`/`skip_type_aliases`/`extra_uses` 제거, `EmitOptions`는 가시성 옵션만 유지. 교차 유닛 const-generic 골든/실행 테스트와 IR 링크 테스트 추가(`tests/ir.rs` 4개, `tests/multiunit.rs` 14개).
 - const-generic/타입 파라미터 struct 확장: 메서드 레벨 타입/const 제네릭, 타입 파라미터 struct(`Box<T>`), generic struct의 interface 구현·`dyn` 캐스트(모노 타입별 thunk/vtable, 교차 유닛 포함) 지원. 모노 인스턴스 키를 수령자 타입/const 인수 + 메서드 인수로 확장하고 교차 유닛 시드/`link_project`에 반영. `tests/stage7.rs`(12개), `tests/multiunit.rs`(15개) 검증 확대.
-- 표준 라이브러리 제네릭 컬렉션: `lib/vec.sw`(`Vec<T>`, `vec_new<T>`)와 `lib/map.sw`(`Map<K, V>`, `map_new<K, V>`) 추가. 교차 유닛 제네릭 자유 함수 모노모픽화(`FuncMonoKey` 시드, `ImportedFunc` 제네릭 메타·인스턴스별 effect 전파)와 제네릭 함수/메서드 본문의 함수별 메타데이터(표현식 타입·호출 대상·지역 변수 타입·dyn 캐스트) 분리로 같은 템플릿의 다중 타입 인스턴스(`Vec<i32>`/`Vec<String>`, `Map<i32, String>`/`Map<String, i32>`)가 교차 유닛에서도 올바르게 방출된다. `tests/collections.rs`(3개), `tests/multiunit.rs`(17개) 검증 확대.
-- 동시성 심화: 정적 `Send`/`Sync` 타입 능력과 제네릭 제약(`<T: Send>`/`<T: Sync>`, 위반 `E0419`), struct 마커 `@send`/`@sync`, `@shared` 전역의 `Sync` 강제(`E0454`) 및 `@sync` struct의 `@realtime` 공유 접근 허용을 구현. `lib/sync.sw`에 1024슬롯 bounded lock-free MPSC `MpscRingBufferF32`(Vyukov sequence 알고리즘, 단일 소비자 claim, `@send @sync`, init/push/pop/available 래퍼)를 추가하고 SPSC `RingBufferF32`도 마커 부여. 단일 스레드 wrap·4생산자/1소비자 멀티스레드 E2E, Send/Sync 제약·교차 유닛 마커·`@shared` `E0454` 테스트 추가(`tests/concurrency.rs` 9개, `tests/multiunit.rs` 18개).
-- 표준 라이브러리 확장: `lib/str.sw`에 `StringBuilder`(`sb_new`/`sb_from`, `push_byte`/`push_bytes`/`push_str`/`push_i32`, `len`/`is_empty`/`clear`, `build`) 추가, `lib/test.sw`에 fail-fast 테스트 단언 모듈(`assert_true`/`assert_false`/`assert_eq_bool`/`assert_eq_i32`/`assert_ne_i32`/`assert_eq_f32`/`assert_near_f32`/`assert_eq_str`/`fail`) 추가. 둘 다 `@cold`이며 `@realtime` 호출은 `E0301`. `tests/stdlib.rs`(3개) 검증 추가.
+- 표준 라이브러리 제네릭 컬렉션: `lib/core/vec.sw`(`Vec<T>`, `vec_new<T>`)와 `lib/core/map.sw`(`Map<K, V>`, `map_new<K, V>`) 추가. 교차 유닛 제네릭 자유 함수 모노모픽화(`FuncMonoKey` 시드, `ImportedFunc` 제네릭 메타·인스턴스별 effect 전파)와 제네릭 함수/메서드 본문의 함수별 메타데이터(표현식 타입·호출 대상·지역 변수 타입·dyn 캐스트) 분리로 같은 템플릿의 다중 타입 인스턴스(`Vec<i32>`/`Vec<String>`, `Map<i32, String>`/`Map<String, i32>`)가 교차 유닛에서도 올바르게 방출된다. `tests/collections.rs`(3개), `tests/multiunit.rs`(17개) 검증 확대.
+- 동시성 심화: 정적 `Send`/`Sync` 타입 능력과 제네릭 제약(`<T: Send>`/`<T: Sync>`, 위반 `E0419`), struct 마커 `@send`/`@sync`, `@shared` 전역의 `Sync` 강제(`E0454`) 및 `@sync` struct의 `@realtime` 공유 접근 허용을 구현. `lib/core/sync.sw`에 1024슬롯 bounded lock-free MPSC `MpscRingBufferF32`(Vyukov sequence 알고리즘, 단일 소비자 claim, `@send @sync`, init/push/pop/available 래퍼)를 추가하고 SPSC `RingBufferF32`도 마커 부여. 단일 스레드 wrap·4생산자/1소비자 멀티스레드 E2E, Send/Sync 제약·교차 유닛 마커·`@shared` `E0454` 테스트 추가(`tests/concurrency.rs` 9개, `tests/multiunit.rs` 18개).
+- 표준 라이브러리 확장: `lib/core/str.sw`에 `StringBuilder`(`sb_new`/`sb_from`, `push_byte`/`push_bytes`/`push_str`/`push_i32`, `len`/`is_empty`/`clear`, `build`) 추가, `lib/core/test.sw`에 fail-fast 테스트 단언 모듈(`assert_true`/`assert_false`/`assert_eq_bool`/`assert_eq_i32`/`assert_ne_i32`/`assert_eq_f32`/`assert_near_f32`/`assert_eq_str`/`fail`) 추가. 둘 다 `@cold`이며 `@realtime` 호출은 `E0301`. `tests/stdlib.rs`(3개) 검증 추가.
 - 로컬 고정 배열 리터럴 승격 수정: 구조체/확장 메서드, 제네릭 함수, 제네릭 구조체 메서드, 함수 리터럴 본문에도 `_c_*` 상수 승격을 적용하고 이름을 함수별로 고유화(`_c_a_0`, `_c_a_1`)해 메서드 내 `[0, ...]` 리터럴이 `0`으로 방출되던 문제와 동명 로컬 충돌을 해결. `tests/ir.rs`(5개), `tests/stage7.rs`(13개) 검증 확대.
-- Parse, Don't Validate 1차 적용: `@opaque struct` 속성(정의 유닛 밖 필드 접근·리터럴 생성 `E0442`, 메서드/전달은 허용)을 언어에 추가하고 `lib/params.sw`에 핵심 파라미터 타입 `SampleRate`(`1..=768000`), `FrameCount`(`1..=1048576`), `CutoffHz`(`0 < hz < sr/2`)와 `Result<T, ParamError>` 파서, `@realtime @inline` 접근자를 구현. `@realtime` 경계 규칙은 완화하지 않고 유지하며, 접근자는 `@realtime`에서 동작하고 금지 effect(`E0301`)와 `@opaque` 필드 접근(`E0442`)은 계속 거부됨을 회귀 검증. `tests/params.rs`(5개) 추가.
+- Parse, Don't Validate 1차 적용: `@opaque struct` 속성(정의 유닛 밖 필드 접근·리터럴 생성 `E0442`, 메서드/전달은 허용)을 언어에 추가하고 `lib/core/params.sw`에 핵심 파라미터 타입 `SampleRate`(`1..=768000`), `FrameCount`(`1..=1048576`), `CutoffHz`(`0 < hz < sr/2`)와 `Result<T, ParamError>` 파서, `@realtime @inline` 접근자를 구현. `@realtime` 경계 규칙은 완화하지 않고 유지하며, 접근자는 `@realtime`에서 동작하고 금지 effect(`E0301`)와 `@opaque` 필드 접근(`E0442`)은 계속 거부됨을 회귀 검증. `tests/params.rs`(5개) 추가.
 - 툴링 1차: `pawift lsp` stdio LSP 서버 추가(실제 멀티유닛 타입체커 기반 진단, hover, completion, definition(교차 유닛 포함), documentSymbol, full-document formatting), `src/fmt.rs` 보수적 포매터(2-space 중첩 들여쓰기, trailing 공백/CRLF 정리, 멀티라인 문자열·`@pas` 블록 원문 보존) 도입. VS Code 확장을 LSP 클라이언트로 갱신(진단/호버/완성/정의/개요/포맷팅, 서버 재시작·문서 포맷 명령)하고 문법/스니펫 갱신 후 `.vsix`·TextMate 번들 재빌드. `tests/tooling.rs`(3개) 검증 추가.
+
+- 라이브러리 구조 분리: 표준 라이브러리를 `lib/core/`로 이동하고 `lib/vendor/`를 추가. import 탐색 순서에 `lib/core` → `lib/vendor` → `lib`(레거시/사용자 flat 폴백)를 반영하고 설치·LSP·테스트 경로를 갱신. 첫 벤더 바인딩으로 raylib 5.x C ABI 래퍼(`lib/vendor/raylib.sw`: 타입 9종, 키/플래그/팔레트 상수, 윈도·입력·2D/3D 그리기·텍스처/이미지·색·랜덤·충돌 함수)를 추가. 모든 C 호출은 `@extern(lib: "raylib")` + `@effect(io)`라 `{$linklib raylib}`가 방출되고 `@realtime` 호출은 `E0301`이며, 팔레트/rgba 도우미만 순수 `@realtime`이다. `tests/vendor.rs`(3개)로 타입체크/링크 지시자/effect 경계/실제 raylib 링크 E2E(미설치 시 스킵)를 검증하고 설치 테스트에 core 모듈 import를 추가.
 
 범용 언어 방향 결정: [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md)(ARC Track B, FPC+IR 후 C 실험, `Result`/교차 유닛 타입 동일성 우선, Track B 한정 문법 완화, CLI/개발도구 타깃). Phase 0 결과와 Phase 1a 범위는 [decisions/0006-typed-ir-scope.md](decisions/0006-typed-ir-scope.md) 참조.
 
@@ -51,7 +53,7 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 204개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 207개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 
@@ -74,11 +76,12 @@ cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 | `src/fmt.rs` | 소스 포매터(`format_source`) |
 | `src/lsp.rs` | stdio LSP 서버(JSON-RPC, 진단/hover/completion/definition/symbol/formatting) |
 | `runtime/s2p_rt.pas` | TLS thread id, Arena Owner/claim, `rt_guard_*` 헬퍼 |
-| `lib/sync.sw` | SPSC `RingBufferF32`, MPSC `MpscRingBufferF32`(Vyukov sequence, `@send @sync`), atomic helpers |
-| `lib/str.sw` | `@cold` 문자열 유틸, `ParseError`, `StringBuilder` |
-| `lib/test.sw` | `@cold` fail-fast 테스트 단언(`assert_*`, `fail`) |
-| `lib/params.sw` | `@opaque` 검증 DSP 파라미터(`SampleRate`/`FrameCount`/`CutoffHz`)와 파서 |
-| `lib/fs.sw` | Track B 파일 읽기/쓰기(`read_text`/`write_text`, 상태 코드) |
-| `lib/vec.sw` / `lib/map.sw` | Track B 제네릭 컬렉션 `Vec<T>` / 선형 스캔 `Map<K, V>` |
-| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3), `tests/params.rs` (5), `tests/tooling.rs` (3) | 단계별 신규 테스트 |
+| `lib/core/sync.sw` | SPSC `RingBufferF32`, MPSC `MpscRingBufferF32`(Vyukov sequence, `@send @sync`), atomic helpers |
+| `lib/core/str.sw` | `@cold` 문자열 유틸, `ParseError`, `StringBuilder` |
+| `lib/core/test.sw` | `@cold` fail-fast 테스트 단언(`assert_*`, `fail`) |
+| `lib/core/params.sw` | `@opaque` 검증 DSP 파라미터(`SampleRate`/`FrameCount`/`CutoffHz`)와 파서 |
+| `lib/vendor/raylib.sw` | raylib 5.x C ABI 래퍼(`@extern`+`@effect(io)`, `{$linklib raylib}`) |
+| `lib/core/fs.sw` | Track B 파일 읽기/쓰기(`read_text`/`write_text`, 상태 코드) |
+| `lib/core/vec.sw` / `lib/core/map.sw` | Track B 제네릭 컬렉션 `Vec<T>` / 선형 스캔 `Map<K, V>` |
+| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3), `tests/params.rs` (5), `tests/tooling.rs` (3), `tests/vendor.rs` (3) | 단계별 신규 테스트 |
 | `.github/workflows/ci.yml` | Linux FPC 버전 매트릭스 CI(macOS/Windows 보류) |

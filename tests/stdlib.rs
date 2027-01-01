@@ -158,7 +158,7 @@ func main() -> i32 { return 0; }
 "#,
     )
     .unwrap();
-    let out = compile_project(&src, &[manifest.join("lib")], false);
+    let out = compile_project(&src, &[manifest.join("lib/core"), manifest.join("lib/vendor")], false);
     let rt_diags: Vec<_> = out
         .diags
         .iter()

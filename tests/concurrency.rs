@@ -236,7 +236,7 @@ fn mpsc_ring_multithread_e2e() {
     let dir = tmp_dir("mpsc_mt");
     let root = dir.join("app.sw");
     fs::write(&root, "module app;\nimport sync;\nfunc main() -> i32 { return 0; }\n").unwrap();
-    let out = compile_project(&root, &[manifest.join("lib")], true);
+    let out = compile_project(&root, &[manifest.join("lib/core"), manifest.join("lib/vendor")], true);
     assert!(!out.has_errors(), "unexpected diagnostics: {:?}", out.diags);
     for (name, pas) in &out.units {
         fs::write(dir.join(format!("{name}.pas")), pas).unwrap();
