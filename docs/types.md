@@ -123,23 +123,31 @@ func runProc(p: dyn Processor) -> f32 {
 
 ### 3.1 타입 제네릭
 
-- 제약은 `Numeric`, `Integer`, `SignedInt`, `UnsignedInt`, `Float`, 또는 사용자 `interface`다. (구 MANUAL의 `Int` 표기는 `Integer`로 정정한다.)
+- 제약은 `Numeric`, `Integer`, `SignedInt`, `UnsignedInt`, `Float`, `Send`, `Sync`, 또는 사용자 `interface`다. (구 MANUAL의 `Int` 표기는 `Integer`로 정정한다.)
+- `Send`/`Sync`는 동시성 타입 능력 제약이다. 수치·`bool`·함수 포인터는 둘 다 만족하고, `String`은 `Send`만, `[T]`·`Span`·`Ptr`·`Arena`·`dyn I`는 둘 다 아니다. 사용자 `struct`는 `@send`/`@sync` 마커로 opt-in하며 제네릭 타입 인수도 같은 능력을 만족해야 한다. `@shared` 전역은 `Sync` 타입만 허용한다(`E0454`). 상세 규칙은 [runtime-constraints.md](runtime-constraints.md) §4.1을 따른다.
 - 각 구체 타입 `T`에 대해 모노모픽화된다. 제약 위반은 `E0419`, 중복/모호성은 `E0421`/`E0420`/`E0424`다.
+- 타입 파라미터는 함수뿐 아니라 struct(`Box<T>`, `Box<i32>`)와 메서드(`func pick<T: Numeric>(...)`)에도 사용할 수 있다. struct 타입 인자는 선언·생성 시 명시하며(`Box<i32>(value: ...)`), 메서드 타입 인자는 호출 시 추론하거나 `::<T>`로 명시한다.
 
 ```swift
 @realtime
 func lerp<T: Numeric>(a: T, b: T, t: T) -> T {
   return a + (b - a) * t;
 }
+
+struct Box<T: Numeric> {
+  value: T;
+  func get() -> T { return value; }
+}
 ```
 
 ### 3.2 const 제네릭 (`E0452`)
 
 - 선언: `<const N: i32>`. 정수값 파라미터이며 양의 정수 리터럴 인수별로 모노모픽화된다. 제약은 `i32`/`u32`/`i64`/`u64` 정수 타입이어야 한다.
-- 오용은 `E0452`: 비양수/비리터럴 const 인수, const 인수 누락, struct의 타입 파라미터, const 제네릭 struct 메서드의 자체 제네릭 파라미터, interface 구현/적합성, 명시적 인수 종류 불일치.
-- **struct**: const 파라미터만 지원하며, 사용할 때마다 인자를 반드시 명시한다(`Arr<4>`, 생성 `Arr<4>(...)`). const 파라미터는 고정 배열 길이(`[f32; N]`)를 정할 수 있고, 제네릭 함수·메서드 본문 안에서 `i32` 값으로도 쓸 수 있다(`0..<N`).
-- **struct 메서드**: 호출 지점에서 const 인수 튜플별로 모노모픽화된다(수령자 타입 `StructMono`, `(struct, method, args)` 단위 캐시). `mutating`/`@realtime`을 지원하며 본문은 인스턴스화당 한 번 검사한다.
-- **함수**: 타입·const 파라미터를 선언 순서대로 혼합 가능하다. const 인수는 값 인자에서 추론할 수 없으므로 호출 시 명시한다: `sumArr::<4>(a)`. 각 인수 튜플은 별도 Pascal 타입으로 모노모픽화된다(`TArr__c4`, `sumArr__gc4`).
+- 오용은 `E0452`: 비양수/비리터럴 const 인수, const 인수 누락, 명시적 인수 종류 불일치.
+- **struct**: const·타입 파라미터를 선언 순서대로 혼합할 수 있으며, 사용할 때마다 인자를 반드시 명시한다(`Arr<4>`, 생성 `Arr<4>(...)`). const 파라미터는 고정 배열 길이(`[f32; N]`)를 정할 수 있고, 제네릭 함수·메서드 본문 안에서 `i32` 값으로도 쓸 수 있다(`0..<N`).
+- **struct 메서드**: 수령자 struct의 타입/const 인수와 메서드 자체의 타입/const 제네릭 인수 튜플별로 모노모픽화된다(수령자 타입 `StructMono`, `(struct, method, args)` 단위 캐시). `mutating`/`@realtime`을 지원하며 본문은 인스턴스화당 한 번 검사한다.
+- **interface/`dyn`**: const-generic·타입 파라미터 struct도 interface를 구현하고 `&x as dyn I`로 캐스트할 수 있다. 모노 타입별 thunk/vtable이 생성되며 교차 유닛 모노 타입도 동작한다.
+- **함수**: 타입·const 파라미터를 선언 순서대로 혼합 가능하다. const 인수는 값 인자에서 추론할 수 없으므로 호출 시 명시한다: `sumArr::<4>(a)`. 각 인수 튜플은 별도 Pascal 타입으로 모노모픽화된다(`TArr__c4`, `TBox__gi32`, `sumArr__gc4`).
 
 ```swift
 struct Arr<const N: i32> { data: [f32; N]; }
@@ -217,7 +225,8 @@ let v: f32 = safeDiv(10.0f32, 2.0f32) ?? 0.0f32;
 - 명시적 생성 `ok(v)` / `err(e)`, 빠짐없는 `match`(`ok(let v)` / `err(let e)`, 누락 시 `E0409`).
 - 표현은 FPC **비변형(non-variant) 레코드**(`IsOk` 태그 + `Ok_`/`Err_` 필드)다. 두 페이로드 필드가 항상 존재하므로 `Result<String, E>`나 `Result<[f32], E>`처럼 관리형(heap-managed) payload도 허용되며, 비활성 필드는 `Default(T)`로 초기화된다. 변형 레코드에 관리형 타입을 넣을 수 없는 FPC 제약을 피하기 위한 트레이드오프로, 크기는 두 페이로드 크기의 합에 가깝다.
 - `let` 페이로드 바인딩은 0-복사 필드 참조 치환을 사용한다. 수명·변이 제약은 [memory-model.md](memory-model.md)를 참조한다.
-- `Result`/`Optional`/`Span` 등 구조적 타입 별칭은 다중 유닛 빌드에서 전역으로 하나만 선언된다(먼저 필요로 한 유닛이 소유, 소비 유닛은 그 타입을 재사용하고 FPC `uses`에 소유 유닛을 추가). 유닛 간 `Result` 타입은 동일 타입으로 호환된다.
+- `Result`/`Optional`/`Span` 등 구조적 타입 별칭은 다중 유닛 빌드에서 전역으로 하나만 선언된다(먼저 필요로 한 유닛이 소유, 소비 유닛은 그 타입을 재사용하고 FPC `uses`에 소유 유닛을 추가; 소유권은 IR `local_type_aliases`/`alias_uses`에 고정). 유닛 간 `Result` 타입은 동일 타입으로 호환된다.
+- 교차 유닛 const-generic struct의 모노 타입·생성자·메서드는 정의 유닛이 소유해 방출하고, 소비 유닛은 동일한 모노 타입을 참조한다.
 
 ```swift
 @realtime

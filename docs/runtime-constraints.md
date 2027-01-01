@@ -43,11 +43,17 @@
 
 ### 4.1 동시성 규칙 (`E`/가드)
 
-- **전역 소유권 주석(최소 모델)**: `@realtime` 함수에서 가변 전역을 쓰려면 선언에 `@thread_local`(단일 스레드 상태) 또는 `@shared`(공유)를 붙여야 한다(`E0453`). `@shared` 전역은 `@realtime`에서 직접 읽기·쓰기가 금지되고 `&g`를 `atomic_*` 헬퍼에 넘겨 접근한다. 일반 함수의 `@pas` 전역 쓰기는 `W0451` 경고이며 borrow 분석에 기록된다. 완전한 정적 `Send`/`Sync` 검사는 아직 없으므로 구조체·`[T]`·`String`의 비동기화 교차 스레드 공유는 **UB [unchecked]**다. 검사되는 것은 아래 두 단일 스레드 런타임 객체의 스레드 소유권이며 디버그(`S2P_RT_GUARD`) 빌드에서만이다.
+- **정적 `Send`/`Sync` 모델**: `Send`(값을 다른 스레드로 이전 가능)와 `Sync`(다른 스레드와 공유 가능)는 빌트인 타입 능력이자 제네릭 제약(`<T: Send>`, `<T: Sync>`)이며, 위반은 `E0419`다.
+  - 기본 규칙: 수치 타입·`bool`·`func(...)` 포인터·페이로드 없는 enum은 `Send + Sync`다. `String`은 `Send`만이고 `Sync`가 아니다(FPC `AnsiString`은 원자적 참조 카운트를 쓰지만 동시 변이는 UB). 고정 배열 `[T; N]`, `T?`, `Result<T, E>`, 페이로드 enum은 원소/페이로드 특성을 전파한다. `[T]` 동적 배열, `Span<T>`, `Ptr<T>`, `MutPtr<T>`, `Arena`, `dyn I`는 보수적으로 `Send`/`Sync` 모두 아니다.
+  - 사용자 `struct`는 `@send`/`@sync` 속성으로 명시적으로 opt-in한다. 제네릭 struct는 각 타입 인수도 해당 능력을 만족해야 한다(`@send struct Box<T>`의 `Box<i32>`는 Send, `Box<Span<u8>>`는 아님). 마커는 내부 동기화·전송 안전성에 대한 신뢰 선언이며 거짓 선언은 **UB**다.
+  - `@shared` 전역은 `Sync` 타입만 허용한다(`E0454`). 스칼라·비마커 `Sync` 타입은 `@realtime`에서 직접 읽기·쓰기가 금지되고(`E0453`) `&g`를 `atomic_*` 헬퍼에 넘겨 접근한다. 전역 타입이 `@sync` 마커 struct이면 그 마커가 내부 동기화를 보장한다는 전제로 `@realtime`에서 메서드 호출·필드 접근·`&g` 전달을 허용한다.
+- **전역 소유권 주석**: `@realtime` 함수에서 가변 전역을 쓰려면 선언에 `@thread_local`(단일 스레드 상태) 또는 `@shared`(공유)를 붙여야 한다(`E0453`). `@shared` 전역의 타입은 위 `Sync` 규칙을 만족해야 한다(`E0454`). 일반 함수의 `@pas` 전역 쓰기는 `W0451` 경고이며 borrow 분석에 기록된다.
 - **스레드 식별**: 빌트인 `thread_id() -> u64`(TLS-anchor 주소, 스레드마다 고유, 할당 없음)와 `rt_trap()`(즉시 `Halt(1)`).
 - **`Arena`**: 엄격히 **단일 스레드**다(`a.Offset`은 비원자적). `rt_arena_init`이 생성 스레드를 소유자로 기록하고, 다른 스레드에서 `alloc`/`reset`하면 가드 빌드에서 `rt_trap`한다. 다른 스레드에서 처음 쓰기 전에 그 스레드에서 `arena.claim()`으로 소유권을 명시 이전한다(예: 메인 스레드 초기화 → 오디오 스레드 진입점에서 `claim()`). 릴리스 빌드는 검사하지 않는다.
 - **`String`**: FPC `AnsiString`은 원자적 참조 카운트를 쓰지만 동기화 없는 동시 변이는 **UB**다.
-- **`import sync;`**: `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`는 `ReadBarrier`/`WriteBarrier` + `Interlocked*`(x86_64에서 full barrier)를 사용한다. `RingBufferF32`는 엄격히 **SPSC**(단일 생산자, 단일 소비자)다. 첫 `push()`가 생산자 스레드 ID를 CAS로 claim하고 첫 `pop_or()`가 소비자 ID를 claim하며, 다른 스레드 호출은 가드 빌드에서 `rt_trap`한다(claim은 최선 노력 디버그 탐지이며 동기화가 아니다. 검사는 `@realtime` lib 코드에서 무조건 실행되지만 원자적 로드 몇 번만 든다). 같은 스레드의 push+pop은 허용. `reset()`은 두 claim과 `head`/`tail`을 지우며 버퍼 공개 전에만 호출한다. MPSC/MPMC 사용은 **UB**.
+- **`import sync;`**: `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`는 `ReadBarrier`/`WriteBarrier` + `Interlocked*`(x86_64에서 full barrier)를 사용한다.
+  - `RingBufferF32`는 엄격히 **SPSC**(단일 생산자, 단일 소비자)다. 첫 `push()`가 생산자 스레드 ID를 CAS로 claim하고 첫 `pop_or()`가 소비자 ID를 claim하며, 다른 스레드 호출은 `rt_trap`한다(검사는 lib 코드에서 무조건 실행되지만 원자적 로드 몇 번만 든다). 같은 스레드의 push+pop은 허용. `reset()`은 두 claim과 `head`/`tail`을 지우며 버퍼 공개 전에만 호출한다.
+  - `MpscRingBufferF32`는 엄격히 **MPSC**(다중 생산자, 단일 소비자)인 1024슬롯 bounded queue이며 Vyukov sequence-number 알고리즘을 사용한다. 생산자는 임의의 스레드에서 `push()` 가능하고, 첫 `pop_or()`가 단일 소비자 스레드 ID를 claim하며 다른 소비자 스레드 호출은 `rt_trap`한다. `available()`은 근사치다. `reset()`은 `seq`/`enq`/`deq`/`cons_owner`를 초기화하며 버퍼 공개 전에만 호출한다. 둘 다 `@send @sync` 마커 struct다. 다중 소비자(MPMC)나 생산자/소비자 외 직접 필드 조작은 지원하지 않는다.
 
 ### 4.2 보장하지 않는 것 (명시적 UB/신뢰 경계)
 
@@ -56,4 +62,4 @@
 - **OOM 또는 처리되지 않은 FPC 예외 복구**: Track B에서 프로세스 종료(해제 중 `defer`는 `try..finally`로 실행).
 - **`rt_trap` 복구**: `Arena` 오버플로, 디버그 `Span` OOB, `none!` 언랩은 즉시 복구 불가(`Halt(1)`).
 - **`Alloc | StringOp | Exception | Io` 밖의 effect**: 뮤텍스 락과 syscall은 `EffectSet`이 추적하지 않는다(`@realtime` `@pas` 블록의 공통 토큰은 `E0450`으로 정적 거부, 나머지는 `@pas_effect`로 선언). 전역 변이는 `@realtime`에서 `E0453`(소유권 주석)으로 검사되고, 일반 함수의 `@pas` 전역 쓰기는 `W0451` 경고다.
-- **신뢰 경계**: `@effect`/`@pas_effect` 거짓 선언, `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 수치 UB, 완전한 `Send`/`Sync` 부재, 링버퍼 MPSC 오용은 남은 UB다.
+- **신뢰 경계**: `@effect`/`@pas_effect` 거짓 선언, `@send`/`@sync` 마커의 거짓 선언, `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 수치 UB, MPMC(다중 소비자) 및 링버퍼 직접 필드 조작은 남은 UB다.

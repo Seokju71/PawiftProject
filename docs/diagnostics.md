@@ -44,8 +44,9 @@
 | `E0448` | `match` 스크루티니 변이(대입, `mutating` 메서드 수령자, `&` 전달)가 암 안 0-복사 `let` 바인딩의 live 기간과 겹침 |
 | `E0449` | 한 표현식에 독립적인 effectful 호출이 둘 이상; 평가 순서가 미지정이므로 별도 문장으로 분리 필요 |
 | `E0450` | `@pas` 계약 위반: `@realtime` `@pas` 블록의 금지 토큰, `@realtime` `@pas` 블록의 전역 쓰기, 모르는 `@pas_effect` 이름, `@realtime` 함수에 금지 effect를 선언하는 `@pas_effect` |
-| `E0452` | const 제네릭 오용: 비양수/비리터럴 const 인수, const 인수 누락, struct의 타입 파라미터, const 제네릭 struct 메서드의 자체 제네릭 파라미터, const 제네릭 struct의 interface 적합성, 명시적 인수 종류 불일치 |
-| `E0453` | 전역 접근 소유권 위반: `@realtime`에서 `@thread_local`/`@shared` 주석 없는 가변 전역 쓰기, `@shared` 전역 직접 읽기·쓰기, `@shared`와 `@thread_local` 동시 지정 |
+| `E0452` | const 제네릭 오용: 비양수/비리터럴 const 인수, const 인수 누락, 명시적 인수 종류 불일치 |
+| `E0453` | 전역 접근 소유권 위반: `@realtime`에서 `@thread_local`/`@shared` 주석 없는 가변 전역 쓰기, `@shared` 스칼라/비마커 타입 전역 직접 읽기·쓰기, `@shared`와 `@thread_local` 동시 지정 |
+| `E0454` | `@shared` 전역의 타입이 `Sync`가 아님(`String`/`[T]`/`Span`/`Ptr`/`Arena`/`dyn I`/미마커 struct 등) |
 | `W0451` | 일반 함수의 `@pas` 블록 내 전역 쓰기(경고; borrow 분석에는 기록됨) |
 | `W0430` / `W0431` | 비-void 반환값 버림 / 도달 불가능한 `match` 암 |
 
@@ -63,7 +64,9 @@
 - **`E0448` (`match` 스크루티니 뮤테이션)**: `match` 암의 0-복사 `let` 바인딩이 아직 살아있는 동안 스크루티니 변수에 쓰거나, `mutating` 메서드를 호출하거나, `&`로 넘겼다. 뮤테이션을 바인딩의 마지막 사용 이후로 옮긴다.
 - **`E0449` (평가 순서 의존)**: 한 식 안에 서로 독립적인 부수효과 호출이 둘 이상 있다(예: `get() + get()`, `add2(get(), get())`). 평가 순서는 명세되지 않으므로 별도 문장으로 분리한다. `f(g(x))` 같은 단일 체인과 순수 빌트인(`clamp`, `idiv` 등)은 허용된다.
 - **`E0450` (`@pas` 계약 위반)**: `@realtime` 함수 안의 `@pas` 블록에 할당(`GetMem` 등)·블로킹(`Sleep`/락)·I/O(`WriteLn`) 토큰이 들어 있거나 `@pas` 블록이 전역 변수를 쓰거나, `@pas_effect` 선언이 틀렸다(모르는 효과 이름, `@realtime` 함수에 금지 효과 선언).
-- **`E0453` (전역 소유권 주석)**: `@realtime` 함수에서 전역 변수를 직접 쓰거나 읽었다. 단일 스레드 상태 전역은 `@thread_local`, 여러 스레드가 공유하는 전역은 `@shared`를 붙인다. `@shared` 전역은 `@realtime`에서 직접 읽고 쓸 수 없고 `&g`를 `atomic_*` 헬퍼에 넘겨 접근한다.
+- **`E0453` (전역 소유권 주석)**: `@realtime` 함수에서 전역 변수를 직접 쓰거나 읽었다. 단일 스레드 상태 전역은 `@thread_local`, 여러 스레드가 공유하는 전역은 `@shared`를 붙인다. `@shared` 스칼라·비마커 타입 전역은 `@realtime`에서 직접 읽고 쓸 수 없고 `&g`를 `atomic_*` 헬퍼에 넘겨 접근한다. `@sync` 마커 struct는 내부 동기화를 전제로 직접 메서드 호출·접근이 허용된다.
+- **`E0454` (`@shared` 타입이 `Sync` 아님)**: `@shared` 전역의 타입이 `Sync`가 아니다. 스칼라/`@sync` struct를 쓰거나, 동기화가 내장된 `@sync`·`@send` 마커 struct(예: `sync.MpscRingBufferF32`)를 사용한다. `String`은 `Send` 전용이며 `[T]` 동적 배열·`Span`·`Ptr`·`Arena`·`dyn I`는 `Sync`가 아니다.
+- **`E0419` (제네릭 제약 위반)**: 타입 인수가 `Numeric`/`Send`/`Sync`/사용자 interface 제약을 만족하지 않는다. 예: `share_it::<String>(...)`는 `Sync` 위반, `send_it::<Span<u8>>(...)`는 `Send` 위반.
 - **`W0451` (`@pas` 전역 쓰기)**: 일반 함수의 `@pas` 블록이 전역 변수를 썼다. 경고이며, 해당 변이는 교차 함수 borrow 분석에 기록된다. `@realtime` 함수의 `@pas` 전역 쓰기는 `E0450`으로 거부된다.
-- **`E0452` (const 제네릭 오용)**: const 인수가 양의 정수 리터럴이 아니거나(0 포함), struct에 타입 파라미터를 썼거나, const 제네릭 struct의 메서드에 자체 제네릭 파라미터를 선언했거나 interface를 구현했거나, const 제네릭 함수의 const 인수를 명시하지 않았다.
+- **`E0452` (const 제네릭 오용)**: const 인수가 양의 정수 리터럴이 아니거나(0 포함), const 인수 개수/명시적 인수 종류가 맞지 않거나, const 제네릭 함수·메서드의 const 인수를 명시하지 않았다. struct 타입 파라미터(`Box<T>`)와 메서드 제네릭, generic struct의 interface/`dyn` 적합성은 지원된다(타입 제약 위반은 `E0419`).
 - **`E0436` (`fn` 캡처 금지)**: `fn(...)` 안에서 바깥 지역 변수를 참조했다. 상태가 필요하면 `struct` + `interface` + `dyn I` 패턴을 사용한다.

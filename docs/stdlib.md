@@ -42,10 +42,12 @@
 - **`import math;`** (`@realtime`, 외부 의존성 0):
   - 상수: `PI_F32`, `TAU_F32`, `HALF_PI_F32`, `LN2_F32`, `LN10_F32`, `PI_F64`, `TAU_F64`
   - 함수: `abs_*`, `sqrt_*`, `floor_*`, `ceil_*`, `round_*`, `trunc_*`, `sin_*`, `cos_*`, `tan_f32`, `atan_f32`, `atan2_f32`, `exp_*`, `ln_*`, `log10_f32`, `pow_*`, `tanh_f32`, `lerp_*`, `smoothstep_f32`, `db_to_linear_f32`, `linear_to_db_f32`, `midi_to_hz_f32`, `fast_tanh_f32`, `fast_sin_f32`
-- **`import sync;`** (`@realtime`): `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`, SPSC `RingBufferF32`.
+- **`import sync;`** (`@realtime`): `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`, SPSC `RingBufferF32`(`ring_f32_init`), MPSC `MpscRingBufferF32`(`mpsc_ring_f32_init`, `mpsc_ring_f32_push`, `mpsc_ring_f32_pop_or`, `mpsc_ring_f32_available` 및 동명 메서드). 두 버퍼 모두 `@send @sync` 마커 struct다. `MpscRingBufferF32`는 1024슬롯 bounded queue로 다중 생산자와 단일 소비자를 지원하며 첫 소비자 호출이 소비자 스레드를 claim한다.
 - **`import rand;`** (`@realtime`): xorshift64* `RngState` (`rng_seed`, `next_u64`, `next_f32`, `range_i32`).
 - **`import time;`**: `monotonic_ms()`, `monotonic_us()` (`@realtime`), `sleep_ms(ms)` (`@cold`) via `@pas_uses`.
 - **`import fixed_map;`**: 64슬롯 `FixedMapI32F32` (`fixed_map_init`, `@cold` `set`/`freeze`, `@realtime` O(1) `get_or`/`has`).
+- **`import vec;`** (`@cold`): 제네릭 가변 시퀀스 `Vec<T>`와 생성 함수 `vec_new<T>()`. API: `push`, `len`, `is_empty`, `get`, `get_or`, `set`, `clear`, `pop_or`, `contains`, `index_of`, `first_or`, `last_or`, `clone`, `insert`, `remove`. 동적 배열 `[T]`를 백킹하므로 `Alloc` effect를 가지며 `@realtime`에서 호출하면 `E0301`이다. 여러 타입 인스턴스(`Vec<i32>`, `Vec<String>` 등)를 같은 프로그램/교차 유닛에서 모노모픽화해 사용할 수 있다. 생성 예: `var v: Vec<i32> = vec.vec_new::<i32>();`
+- **`import map;`** (`@cold`): 제네릭 삽입 순서 보존 선형 스캔 맵 `Map<K, V>`와 생성 함수 `map_new<K, V>()`. API: `set`, `get_or`, `has`, `len`, `is_empty`, `key_at`, `val_at`, `clear`, `remove`, `clone`. 키 비교는 `K`의 `==`를 사용하며 조회는 O(n)이다(`@realtime` O(1) 조회는 `fixed_map` 사용). `vec`와 마찬가지로 여러 타입 인스턴스를 모노모픽화하며 `@realtime` 호출은 `E0301`이다. 생성 예: `var m: Map<i32, String> = map.map_new::<i32, String>();`
 - **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`. `IoError`는 `open_failed`/`read_failed`/`write_failed` 열거형이다.
 
 ## 3. 수학·동시성 관련 참고
