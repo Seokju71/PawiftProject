@@ -1,12 +1,12 @@
 //! Lowering from AST + CheckedProgram to typed IR (Phase 1a).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast;
 use crate::ir::*;
 use crate::span::{Interner, Span, Sym};
 use crate::ty::{mangle_pascal_ident, Type};
-use crate::typecheck::{CheckedProgram, FnKey};
+use crate::typecheck::{CheckedProgram, FnKey, MonoMethodKey};
 
 struct StaticExtras {
     byte_consts: HashMap<(u32, u32), (String, usize)>,
@@ -278,7 +278,7 @@ pub fn lower(
             PendingExtra::LocalArray { name, ty, expr } => ConstExtra::LocalArray {
                 name,
                 ty,
-                expr: lowerer.lower_expr(&expr),
+                expr: lowerer.lower_expr(&expr, None),
             },
         })
         .collect();
@@ -368,7 +368,7 @@ pub fn lower(
                 decls.push(Decl::Const {
                     name: *name,
                     ty,
-                    value: lowerer.lower_expr(value),
+                    value: lowerer.lower_expr(value, None),
                     span: *span,
                 });
             }
@@ -383,7 +383,7 @@ pub fn lower(
                 decls.push(Decl::Var {
                     name: *name,
                     ty,
-                    init: init.as_ref().map(|e| lowerer.lower_expr(e)),
+                    init: init.as_ref().map(|e| lowerer.lower_expr(e, None)),
                     align: checked.align_attrs.get(name).copied(),
                     span: *span,
                 });
@@ -456,6 +456,7 @@ pub fn lower(
                         .map(|b| lowerer.lower_block(b, Some(&key)));
                     methods.push(MethodDecl {
                         name: m.func.name,
+                        generics: m.func.generics.clone(),
                         params: msig.params.clone(),
                         ret: msig.ret.clone(),
                         is_mutating: m.is_mutating || msig.is_mutating,
@@ -467,10 +468,10 @@ pub fn lower(
                     });
                 }
                 let fields = sdef.map(|d| d.fields.clone()).unwrap_or_default();
-                let is_const_generic = sdef
-                    .map(|d| !d.const_params.is_empty())
+                let is_generic = sdef
+                    .map(|d| !d.const_params.is_empty() || !d.type_params.is_empty())
                     .unwrap_or(false)
-                    || s.generics.iter().any(|g| g.is_const);
+                    || !s.generics.is_empty();
                 decls.push(Decl::Struct(StructDecl {
                     name: s.name,
                     generics: s.generics.clone(),
@@ -479,7 +480,7 @@ pub fn lower(
                     methods,
                     align: checked.align_attrs.get(&s.name).copied(),
                     is_pub: checked.pub_names.contains(&s.name),
-                    is_const_generic,
+                    is_generic,
                     span: s.span,
                 }));
             }
@@ -551,8 +552,14 @@ pub fn lower(
         .map(|m| StructMonoDef {
             pascal_name: m.pascal_name.clone(),
             base: m.base,
+            type_args: m.type_args.clone(),
             args: m.args.clone(),
             fields: m.fields.clone(),
+            ifaces: checked
+                .structs
+                .get(&m.base)
+                .map(|d| d.ifaces.clone())
+                .unwrap_or_default(),
             is_pub: checked.pub_names.contains(&m.base),
         })
         .collect();
@@ -591,11 +598,13 @@ pub fn lower(
         .mono_method_instances
         .iter()
         .map(|inst| {
-            let key = FnKey::MonoMethod {
+            let key = FnKey::MonoMethod(MonoMethodKey {
                 base: inst.base,
                 method: inst.method,
-                args: inst.const_args.clone(),
-            };
+                type_args: inst.type_args.clone(),
+                const_args: inst.const_args.clone(),
+                method_args: inst.method_args.clone(),
+            });
             let body = method_bodies
                 .get(&(inst.base, inst.method))
                 .map(|b| lowerer.lower_block(b, Some(&key)));
@@ -604,11 +613,28 @@ pub fn lower(
                 for (pname, v) in def.const_params.iter().zip(inst.const_args.iter()) {
                     const_subst.insert(*pname, v.to_string());
                 }
+                if let Some(msig) = def.methods.get(&inst.method) {
+                    let method_const_names: HashSet<Sym> = msig
+                        .const_generics
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .collect();
+                    for (gname, garg) in msig.gen_order.iter().zip(inst.method_args.iter()) {
+                        if method_const_names.contains(gname) {
+                            if let Type::ConstValue(v) = garg {
+                                const_subst.insert(*gname, v.to_string());
+                            }
+                        }
+                    }
+                }
             }
             MonoMethodInstance {
                 base: inst.base,
                 method: inst.method,
+                type_args: inst.type_args.clone(),
                 const_args: inst.const_args.clone(),
+                method_args: inst.method_args.clone(),
+                pascal_method: inst.pascal_method.clone(),
                 pascal_type: inst.pascal_type.clone(),
                 params: inst.params.clone(),
                 ret: inst.ret.clone(),
@@ -665,7 +691,7 @@ pub fn lower(
     };
     aliases.collect_all(checked);
 
-    Unit {
+    let mut unit = Unit {
         name: unit_name.to_string(),
         has_main,
         pub_names: checked.pub_names.clone(),
@@ -678,12 +704,15 @@ pub fn lower(
         enum_defs: checked.enums.clone(),
         interface_defs: checked.interfaces.clone(),
         struct_monos,
+        imported_mono_ifaces: HashMap::new(),
         mono_instances,
         mono_method_instances,
         fn_lits,
         exports,
         bitcasts: checked.bitcasts.clone(),
         const_extras,
+        local_type_aliases: HashSet::new(),
+        alias_uses: Vec::new(),
         array_types: aliases.array_types,
         opt_types: aliases.opt_types,
         ptr_types: aliases.ptr_types,
@@ -692,7 +721,134 @@ pub fn lower(
         res_types: aliases.res_types,
         fn_ptr_types: aliases.fn_ptr_types,
         minmax_types: aliases.minmax_types,
+    };
+    unit.local_type_aliases = unit.type_alias_names();
+    unit
+}
+
+/// Global IR linking for Phase 1b (multi-unit): assigns every monomorphized
+/// const-generic struct definition and method instance to the unit that owns
+/// the base struct, and assigns each structural type alias to its single
+/// global provider unit. Uses are added so the emitter needs no per-project
+/// alias maps or skip options.
+pub fn link_project(mut units: Vec<Unit>) -> Vec<Unit> {
+    let mut struct_owner: HashMap<Sym, String> = HashMap::new();
+    for unit in &units {
+        for decl in &unit.decls {
+            if let Decl::Struct(s) = decl {
+                if s.is_pub {
+                    struct_owner.insert(s.name, unit.name.clone());
+                }
+            }
+        }
     }
+    let mut moved_struct_monos: Vec<(String, StructMonoDef)> = Vec::new();
+    let mut moved_methods: Vec<(String, MonoMethodInstance)> = Vec::new();
+    for idx in 0..units.len() {
+        let unit_name = units[idx].name.clone();
+        let defines_here = units[idx]
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Struct(s) => Some(s.name),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+
+        let mut kept_struct_monos = Vec::new();
+        let mut new_imported_ifaces: Vec<(String, Vec<Sym>)> = Vec::new();
+        for def in units[idx].struct_monos.drain(..) {
+            let target = if defines_here.contains(&def.base) {
+                Some(unit_name.clone())
+            } else {
+                struct_owner.get(&def.base).cloned()
+            };
+            match target {
+                Some(t) if t != unit_name => {
+                    if !def.ifaces.is_empty() {
+                        new_imported_ifaces.push((def.pascal_name.clone(), def.ifaces.clone()));
+                    }
+                    moved_struct_monos.push((t, def));
+                }
+                _ => kept_struct_monos.push(def),
+            }
+        }
+        units[idx].struct_monos = kept_struct_monos;
+        for (name, ifaces) in new_imported_ifaces {
+            units[idx].imported_mono_ifaces.insert(name, ifaces);
+        }
+
+        let mut kept_methods = Vec::new();
+        for inst in units[idx].mono_method_instances.drain(..) {
+            let target = if defines_here.contains(&inst.base) {
+                Some(unit_name.clone())
+            } else {
+                struct_owner.get(&inst.base).cloned()
+            };
+            match target {
+                Some(t) if t != unit_name => moved_methods.push((t, inst)),
+                _ => kept_methods.push(inst),
+            }
+        }
+        units[idx].mono_method_instances = kept_methods;
+    }
+
+    for (target, def) in moved_struct_monos {
+        if let Some(unit) = units.iter_mut().find(|u| u.name == target) {
+            if !unit
+                .struct_monos
+                .iter()
+                .any(|d| {
+                    d.base == def.base
+                        && d.type_args == def.type_args
+                        && d.args == def.args
+                })
+            {
+                unit.struct_monos.push(def);
+            }
+        }
+    }
+    for (target, inst) in moved_methods {
+        if let Some(unit) = units.iter_mut().find(|u| u.name == target) {
+            let same = |x: &MonoMethodInstance| {
+                x.base == inst.base
+                    && x.method == inst.method
+                    && x.type_args == inst.type_args
+                    && x.const_args == inst.const_args
+                    && x.method_args == inst.method_args
+            };
+            if let Some(existing) = unit.mono_method_instances.iter_mut().find(|x| same(x)) {
+                if existing.body.is_none() && inst.body.is_some() {
+                    *existing = inst;
+                }
+            } else {
+                unit.mono_method_instances.push(inst);
+            }
+        }
+    }
+
+    // Structural type alias ownership: first unit in topological order that
+    // needs an alias declares it; later units reference the provider's type.
+    let mut alias_owner: HashMap<String, String> = HashMap::new();
+    for unit in &mut units {
+        let mut aliases: Vec<String> = unit.type_alias_names().into_iter().collect();
+        aliases.sort();
+        unit.local_type_aliases.clear();
+        for alias in aliases {
+            if let Some(provider) = alias_owner.get(&alias).cloned() {
+                if provider != unit.name
+                    && !unit.imports.contains(&provider)
+                    && !unit.alias_uses.contains(&provider)
+                {
+                    unit.alias_uses.push(provider);
+                }
+            } else {
+                alias_owner.insert(alias.clone(), unit.name.clone());
+                unit.local_type_aliases.insert(alias);
+            }
+        }
+    }
+    units
 }
 
 struct Lowerer<'a> {
@@ -704,21 +860,78 @@ struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     fn local_ty(&self, span: Span, name: Sym, fn_key: Option<&FnKey>) -> Type {
-        self.checked
-            .local_decl_types
-            .get(&(span.lo, span.hi))
-            .cloned()
+        fn_key
+            .and_then(|k| {
+                self.checked
+                    .fn_local_decl_types
+                    .get(&(k.clone(), span.lo, span.hi))
+                    .cloned()
+            })
+            .or_else(|| self.checked.local_decl_types.get(&(span.lo, span.hi)).cloned())
             .or_else(|| {
                 fn_key.and_then(|k| self.checked.local_types.get(&(k.clone(), name)).cloned())
             })
             .unwrap_or(Type::I32)
     }
 
-    fn is_rt_call(&self, expr: &ast::Expr) -> bool {
+    fn meta_expr_ty(&self, key: (u32, u32), fn_key: Option<&FnKey>) -> Option<Type> {
+        fn_key
+            .and_then(|k| {
+                self.checked
+                    .fn_expr_types
+                    .get(&(k.clone(), key.0, key.1))
+                    .cloned()
+            })
+            .or_else(|| self.checked.expr_types.get(&key).cloned())
+    }
+
+    fn meta_call_target(
+        &self,
+        key: (u32, u32),
+        fn_key: Option<&FnKey>,
+    ) -> Option<CallTarget> {
+        fn_key
+            .and_then(|k| {
+                self.checked
+                    .fn_call_targets
+                    .get(&(k.clone(), key.0, key.1))
+                    .cloned()
+            })
+            .or_else(|| self.checked.call_targets.get(&key).cloned())
+    }
+
+    fn meta_implicit_wrap(&self, key: (u32, u32), fn_key: Option<&FnKey>) -> Option<Type> {
+        fn_key
+            .and_then(|k| {
+                self.checked
+                    .fn_implicit_wraps
+                    .get(&(k.clone(), key.0, key.1))
+                    .cloned()
+            })
+            .or_else(|| self.checked.implicit_wraps.get(&key).cloned())
+    }
+
+    fn meta_dyn_cast(
+        &self,
+        key: (u32, u32),
+        fn_key: Option<&FnKey>,
+    ) -> Option<(Type, Sym)> {
+        fn_key
+            .and_then(|k| {
+                self.checked
+                    .fn_dyn_casts
+                    .get(&(k.clone(), key.0, key.1))
+                    .cloned()
+            })
+            .or_else(|| self.checked.dyn_casts.get(&key).cloned())
+    }
+
+    fn is_rt_call(&self, expr: &ast::Expr, fn_key: Option<&FnKey>) -> bool {
         if let ast::Expr::Call { callee, span, .. } = expr {
-            if let Some(ct) = self.checked.call_targets.get(&(span.lo, span.hi)) {
-                return match ct {
+            if let Some(ct) = self.meta_call_target((span.lo, span.hi), fn_key) {
+                return match &ct {
                     CallTarget::Free { is_realtime, .. }
+                    | CallTarget::Method { is_realtime, .. }
                     | CallTarget::DynMethod { is_realtime, .. }
                     | CallTarget::ExtMethod { is_realtime, .. }
                     | CallTarget::FnPtrCall { is_realtime } => *is_realtime,
@@ -726,20 +939,30 @@ impl<'a> Lowerer<'a> {
                 };
             }
             if let ast::Expr::Member { base, name, .. } = callee.as_ref() {
-                if let Some(ty) = self.checked.expr_types.get(&(base.span().lo, base.span().hi)) {
-                    if let Type::Struct(st) = ty {
+                if let Some(ty) = self.meta_expr_ty((base.span().lo, base.span().hi), fn_key) {
+                    if let Type::Struct(st) = &ty {
                         return self.checked.rt_funcs.contains(&FnKey::Method(*st, *name));
                     }
                 }
             }
             if let ast::Expr::Member { base, name, .. } = callee.as_ref() {
-                if let Some(ty) = self.checked.expr_types.get(&(base.span().lo, base.span().hi)) {
-                    if let Type::StructMono { base: bst, args: cargs, .. } = ty {
-                        return self.checked.rt_funcs.contains(&FnKey::MonoMethod {
-                            base: *bst,
-                            method: *name,
-                            args: cargs.clone(),
-                        });
+                if let Some(ty) = self.meta_expr_ty((base.span().lo, base.span().hi), fn_key) {
+                    if let Type::StructMono {
+                        base: bst,
+                        type_args,
+                        args: cargs,
+                        ..
+                    } = &ty
+                    {
+                        return self.checked.rt_funcs.contains(&FnKey::MonoMethod(
+                            MonoMethodKey {
+                                base: *bst,
+                                method: *name,
+                                type_args: type_args.clone(),
+                                const_args: cargs.clone(),
+                                method_args: Vec::new(),
+                            },
+                        ));
                     }
                 }
             }
@@ -747,22 +970,19 @@ impl<'a> Lowerer<'a> {
         false
     }
 
-    fn lower_expr(&self, expr: &ast::Expr) -> Expr {
+    fn lower_expr(&self, expr: &ast::Expr, fn_key: Option<&FnKey>) -> Expr {
         let sp = expr.span();
         let key = (sp.lo, sp.hi);
         let ty = self
-            .checked
-            .expr_types
-            .get(&key)
-            .cloned()
+            .meta_expr_ty(key, fn_key)
             .unwrap_or(Type::Error);
         let meta = ExprMeta {
             ty,
-            implicit_wrap: self.checked.implicit_wraps.get(&key).cloned(),
-            dyn_cast: self.checked.dyn_casts.get(&key).copied(),
+            implicit_wrap: self.meta_implicit_wrap(key, fn_key),
+            dyn_cast: self.meta_dyn_cast(key, fn_key),
             local_const: self.local_consts.get(&key).cloned(),
-            call_target: self.checked.call_targets.get(&key).cloned(),
-            is_rt_call: self.is_rt_call(expr),
+            call_target: self.meta_call_target(key, fn_key),
+            is_rt_call: self.is_rt_call(expr, fn_key),
             byte_const: if matches!(expr, ast::Expr::ByteStr { .. }) {
                 self.byte_consts.get(&key).cloned()
             } else {
@@ -813,7 +1033,7 @@ impl<'a> Lowerer<'a> {
                     .map(|p| match p {
                         ast::StrInterpPart::Lit(sym) => StrInterpPart::Lit(*sym),
                         ast::StrInterpPart::Expr { expr, spec } => StrInterpPart::Expr {
-                            expr: Box::new(self.lower_expr(expr)),
+                            expr: Box::new(self.lower_expr(expr, fn_key)),
                             spec: *spec,
                         },
                     })
@@ -828,24 +1048,24 @@ impl<'a> Lowerer<'a> {
             },
             ast::Expr::Unary { op, operand, .. } => Expr::Unary {
                 op: *op,
-                operand: Box::new(self.lower_expr(operand)),
+                operand: Box::new(self.lower_expr(operand, fn_key)),
                 span: sp,
                 meta,
             },
             ast::Expr::Binary { op, lhs, rhs, .. } => Expr::Binary {
                 op: *op,
-                lhs: Box::new(self.lower_expr(lhs)),
-                rhs: Box::new(self.lower_expr(rhs)),
+                lhs: Box::new(self.lower_expr(lhs, fn_key)),
+                rhs: Box::new(self.lower_expr(rhs, fn_key)),
                 span: sp,
                 meta,
             },
             ast::Expr::Call { callee, args, .. } => Expr::Call {
-                callee: Box::new(self.lower_expr(callee)),
+                callee: Box::new(self.lower_expr(callee, fn_key)),
                 args: args
                     .iter()
                     .map(|a| Arg {
                         label: a.label,
-                        value: self.lower_expr(&a.value),
+                        value: self.lower_expr(&a.value, fn_key),
                         span: a.span,
                     })
                     .collect(),
@@ -853,13 +1073,13 @@ impl<'a> Lowerer<'a> {
                 meta,
             },
             ast::Expr::Index { base, index, .. } => Expr::Index {
-                base: Box::new(self.lower_expr(base)),
-                index: Box::new(self.lower_expr(index)),
+                base: Box::new(self.lower_expr(base, fn_key)),
+                index: Box::new(self.lower_expr(index, fn_key)),
                 span: sp,
                 meta,
             },
             ast::Expr::Member { base, name, .. } => Expr::Member {
-                base: Box::new(self.lower_expr(base)),
+                base: Box::new(self.lower_expr(base, fn_key)),
                 name: *name,
                 span: sp,
                 meta,
@@ -870,29 +1090,29 @@ impl<'a> Lowerer<'a> {
                 inclusive,
                 ..
             } => Expr::Range {
-                start: Box::new(self.lower_expr(start)),
-                end: Box::new(self.lower_expr(end)),
+                start: Box::new(self.lower_expr(start, fn_key)),
+                end: Box::new(self.lower_expr(end, fn_key)),
                 inclusive: *inclusive,
                 span: sp,
                 meta,
             },
             ast::Expr::ArrayLit { elems, .. } => Expr::ArrayLit {
-                elems: elems.iter().map(|e| self.lower_expr(e)).collect(),
+                elems: elems.iter().map(|e| self.lower_expr(e, fn_key)).collect(),
                 span: sp,
                 meta,
             },
             ast::Expr::Cast { expr, .. } => Expr::Cast {
-                expr: Box::new(self.lower_expr(expr)),
+                expr: Box::new(self.lower_expr(expr, fn_key)),
                 span: sp,
                 meta,
             },
             ast::Expr::Unwrap { operand, .. } => Expr::Unwrap {
-                operand: Box::new(self.lower_expr(operand)),
+                operand: Box::new(self.lower_expr(operand, fn_key)),
                 span: sp,
                 meta,
             },
             ast::Expr::Propagate { operand, .. } => Expr::Propagate {
-                operand: Box::new(self.lower_expr(operand)),
+                operand: Box::new(self.lower_expr(operand, fn_key)),
                 span: sp,
                 meta,
             },
@@ -935,7 +1155,7 @@ impl<'a> Lowerer<'a> {
             } => Stmt::Let {
                 name: *name,
                 ty: self.local_ty(*span, *name, fn_key),
-                init: init.as_ref().map(|e| self.lower_expr(e)),
+                init: init.as_ref().map(|e| self.lower_expr(e, fn_key)),
                 span: *span,
             },
             ast::Stmt::Var {
@@ -946,7 +1166,7 @@ impl<'a> Lowerer<'a> {
             } => Stmt::Var {
                 name: *name,
                 ty: self.local_ty(*span, *name, fn_key),
-                init: init.as_ref().map(|e| self.lower_expr(e)),
+                init: init.as_ref().map(|e| self.lower_expr(e, fn_key)),
                 span: *span,
             },
             ast::Stmt::Assign {
@@ -955,13 +1175,13 @@ impl<'a> Lowerer<'a> {
                 rhs,
                 span,
             } => Stmt::Assign {
-                lhs: self.lower_expr(lhs),
+                lhs: self.lower_expr(lhs, fn_key),
                 op: *op,
-                rhs: self.lower_expr(rhs),
+                rhs: self.lower_expr(rhs, fn_key),
                 span: *span,
             },
             ast::Stmt::Expr { expr, span } => Stmt::Expr {
-                expr: self.lower_expr(expr),
+                expr: self.lower_expr(expr, fn_key),
                 span: *span,
             },
             ast::Stmt::If {
@@ -970,7 +1190,7 @@ impl<'a> Lowerer<'a> {
                 else_blk,
                 span,
             } => Stmt::If {
-                cond: self.lower_expr(cond),
+                cond: self.lower_expr(cond, fn_key),
                 then_blk: self.lower_block(then_blk, fn_key),
                 else_blk: else_blk
                     .as_ref()
@@ -978,7 +1198,7 @@ impl<'a> Lowerer<'a> {
                 span: *span,
             },
             ast::Stmt::While { cond, body, span } => Stmt::While {
-                cond: self.lower_expr(cond),
+                cond: self.lower_expr(cond, fn_key),
                 body: self.lower_block(body, fn_key),
                 span: *span,
             },
@@ -991,7 +1211,7 @@ impl<'a> Lowerer<'a> {
             } => Stmt::For {
                 var: *var,
                 ty: self.local_ty(*span, *var, fn_key),
-                iter: self.lower_expr(iter),
+                iter: self.lower_expr(iter, fn_key),
                 body: self.lower_block(body, fn_key),
                 span: *span,
             },
@@ -1000,7 +1220,7 @@ impl<'a> Lowerer<'a> {
                 arms,
                 span,
             } => Stmt::Match {
-                scrutinee: self.lower_expr(scrutinee),
+                scrutinee: self.lower_expr(scrutinee, fn_key),
                 arms: arms
                     .iter()
                     .map(|arm| MatchArm {
@@ -1012,7 +1232,7 @@ impl<'a> Lowerer<'a> {
                 span: *span,
             },
             ast::Stmt::Return { value, span } => Stmt::Return {
-                value: value.as_ref().map(|e| self.lower_expr(e)),
+                value: value.as_ref().map(|e| self.lower_expr(e, fn_key)),
                 span: *span,
             },
             ast::Stmt::Break(sp) => Stmt::Break(*sp),
@@ -1027,7 +1247,7 @@ impl<'a> Lowerer<'a> {
                 span: *span,
             },
             ast::Stmt::Defer { expr, span } => Stmt::Defer {
-                expr: Box::new(self.lower_expr(expr)),
+                expr: Box::new(self.lower_expr(expr, fn_key)),
                 span: *span,
             },
             ast::Stmt::Error(sp) => Stmt::Error(*sp),
@@ -1049,6 +1269,17 @@ struct AliasCollector<'a> {
 
 impl<'a> AliasCollector<'a> {
     fn collect(&mut self, ty: &Type) {
+        if ty.contains_generic()
+            || matches!(
+                ty,
+                Type::Error
+                    | Type::IntLiteral
+                    | Type::FloatLiteral
+                    | Type::ConstValue(_)
+            )
+        {
+            return;
+        }
         match ty {
             Type::Array { elem, len } => {
                 self.collect(elem);
@@ -1151,19 +1382,34 @@ impl<'a> AliasCollector<'a> {
         for ty in checked.local_types.values() {
             self.collect(ty);
         }
+        for ty in checked.local_decl_types.values() {
+            self.collect(ty);
+        }
+        for ty in checked.fn_local_decl_types.values() {
+            self.collect(ty);
+        }
         for ty in checked.expr_types.values() {
             self.collect(ty);
         }
-        for (&(lo, hi), ct) in &checked.call_targets {
+        for ty in checked.fn_expr_types.values() {
+            self.collect(ty);
+        }
+        let mut check_minmax = |ct: &CallTarget, ty: Option<&Type>| {
             if matches!(
                 ct,
                 CallTarget::BuiltinMin | CallTarget::BuiltinMax | CallTarget::BuiltinClamp
             ) {
-                if let Some(ty) = checked.expr_types.get(&(lo, hi)) {
+                if let Some(ty) = ty {
                     let code = ty.mangle_code(self.interner);
                     self.minmax_types.entry(code).or_insert_with(|| ty.clone());
                 }
             }
+        };
+        for (&(lo, hi), ct) in &checked.call_targets {
+            check_minmax(ct, checked.expr_types.get(&(lo, hi)));
+        }
+        for (&(ref fk, lo, hi), ct) in &checked.fn_call_targets {
+            check_minmax(ct, checked.fn_expr_types.get(&(fk.clone(), lo, hi)));
         }
     }
 }

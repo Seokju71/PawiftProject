@@ -21,8 +21,19 @@ pub enum Type {
     Array { elem: Box<Type>, len: u32 },
     ParamArray { elem: Box<Type>, param: Sym },
     ConstValue(u32),
-    StructMono { base: Sym, args: Vec<u32>, fields: Vec<(Sym, Type)> },
-    StructParam { base: Sym, params: Vec<Sym>, const_params: Vec<Sym>, fields: Vec<(Sym, Type)> },
+    StructMono {
+        base: Sym,
+        type_args: Vec<Type>,
+        args: Vec<u32>,
+        fields: Vec<(Sym, Type)>,
+    },
+    StructParam {
+        base: Sym,
+        type_args: Vec<Type>,
+        params: Vec<Type>,
+        const_params: Vec<Sym>,
+        fields: Vec<(Sym, Type)>,
+    },
     DynArray(Box<Type>),
     Span(Box<Type>),
     Ptr(Box<Type>),
@@ -50,7 +61,14 @@ pub struct StructDef {
     pub ifaces: Vec<Sym>,
     pub fields: Vec<(Sym, Type)>,
     pub methods: HashMap<Sym, MethodSig>,
+    pub type_params: Vec<Sym>,
+    pub type_param_constraints: Vec<Option<Sym>>,
     pub const_params: Vec<Sym>,
+    /// Declaration order of struct generic parameters: (name, is_const).
+    pub generic_order: Vec<(Sym, bool)>,
+    /// Explicit cross-thread marker attributes (`@send` / `@sync`).
+    pub is_send: bool,
+    pub is_sync: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +80,9 @@ pub struct MethodSig {
     pub is_inline: bool,
     pub params: Vec<(Sym, crate::ast::Passing, Type)>,
     pub ret: Type,
+    pub generics: Vec<(Sym, Option<Sym>)>,
+    pub const_generics: Vec<(Sym, Option<Sym>)>,
+    pub gen_order: Vec<Sym>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,18 +171,62 @@ impl Type {
                 elem: Box::new(elem.substitute(map)),
                 param: *param,
             },
-            Type::StructMono { base, args, fields } => Type::StructMono {
+            Type::StructMono { base, type_args, args, fields } => Type::StructMono {
                 base: *base,
+                type_args: type_args.iter().map(|t| t.substitute(map)).collect(),
                 args: args.clone(),
                 fields: fields.iter().map(|(n, t)| (*n, t.substitute(map))).collect(),
             },
-            Type::StructParam { base, params, const_params, fields } => Type::StructParam {
-                base: *base,
-                params: params.clone(),
-                const_params: const_params.clone(),
-                fields: fields.iter().map(|(n, t)| (*n, t.substitute(map))).collect(),
-            },
+            Type::StructParam { base, type_args, params, const_params, fields } => {
+                let new_targs: Vec<Type> = type_args.iter().map(|t| t.substitute(map)).collect();
+                let fields2: Vec<(Sym, Type)> = fields
+                    .iter()
+                    .map(|(n, t)| (*n, t.substitute(map)))
+                    .collect();
+                if params.is_empty()
+                    && const_params.is_empty()
+                    && !new_targs.iter().any(|t| t.contains_generic())
+                {
+                    Type::StructMono {
+                        base: *base,
+                        type_args: new_targs,
+                        args: Vec::new(),
+                        fields: fields2,
+                    }
+                } else {
+                    Type::StructParam {
+                        base: *base,
+                        type_args: new_targs,
+                        params: params.iter().map(|t| t.substitute(map)).collect(),
+                        const_params: const_params.clone(),
+                        fields: fields2,
+                    }
+                }
+            }
             _ => self.clone(),
+        }
+    }
+
+    pub fn contains_generic(&self) -> bool {
+        match self {
+            Type::GenericParam { .. } => true,
+            Type::ParamArray { elem, .. } => elem.contains_generic(),
+            Type::Array { elem, .. }
+            | Type::DynArray(elem)
+            | Type::Span(elem)
+            | Type::Ptr(elem)
+            | Type::MutPtr(elem)
+            | Type::Optional(elem) => elem.contains_generic(),
+            Type::Result { ok, err } => ok.contains_generic() || err.contains_generic(),
+            Type::StructMono { type_args, fields, .. }
+            | Type::StructParam { type_args, fields, .. } => {
+                type_args.iter().any(|t| t.contains_generic())
+                    || fields.iter().any(|(_, t)| t.contains_generic())
+            }
+            Type::FuncPtr { params, ret, .. } => {
+                params.iter().any(|t| t.contains_generic()) || ret.contains_generic()
+            }
+            _ => false,
         }
     }
 
@@ -187,20 +252,30 @@ impl Type {
                 ok: Box::new(ok.substitute_consts(map)),
                 err: Box::new(err.substitute_consts(map)),
             },
-            Type::StructMono { base, args, fields } => Type::StructMono {
+            Type::StructMono { base, type_args, args, fields } => Type::StructMono {
                 base: *base,
+                type_args: type_args.iter().map(|t| t.substitute_consts(map)).collect(),
                 args: args.clone(),
                 fields: fields.iter().map(|(n, t)| (*n, t.substitute_consts(map))).collect(),
             },
-            Type::StructParam { base, params, const_params, fields } => {
+            Type::StructParam { base, type_args, params, const_params, fields } => {
+                let new_targs: Vec<Type> = type_args.iter().map(|t| t.substitute_consts(map)).collect();
                 let mut field_map: HashMap<Sym, u32> = HashMap::new();
                 let mut vals: Vec<u32> = Vec::new();
                 let mut all_known = true;
-                for (cname, pname) in const_params.iter().zip(params.iter()) {
-                    match map.get(pname) {
+                for (cname, pty) in const_params.iter().zip(params.iter()) {
+                    let resolved = match pty {
+                        Type::ConstValue(v) => Some(*v),
+                        Type::GenericParam { name, .. } => map.get(name).copied(),
+                        other => match other.substitute_consts(map) {
+                            Type::ConstValue(v) => Some(v),
+                            _ => None,
+                        },
+                    };
+                    match resolved {
                         Some(v) => {
-                            field_map.insert(*cname, *v);
-                            vals.push(*v);
+                            field_map.insert(*cname, v);
+                            vals.push(v);
                         }
                         None => {
                             all_known = false;
@@ -212,16 +287,21 @@ impl Type {
                     .iter()
                     .map(|(n, t)| (*n, t.substitute_consts(&field_map).substitute_consts(map)))
                     .collect();
-                if all_known && const_params.len() == params.len() {
+                if all_known
+                    && const_params.len() == params.len()
+                    && !new_targs.iter().any(|t| t.contains_generic())
+                {
                     Type::StructMono {
                         base: *base,
+                        type_args: new_targs,
                         args: vals,
                         fields: new_fields,
                     }
                 } else {
                     Type::StructParam {
                         base: *base,
-                        params: params.clone(),
+                        type_args: new_targs,
+                        params: params.iter().map(|t| t.substitute_consts(map)).collect(),
                         const_params: const_params.clone(),
                         fields: new_fields,
                     }
@@ -424,17 +504,22 @@ impl Type {
             Type::Array { elem, len } => format!("A{}{}", len, elem.mangle_code(interner)),
             Type::ParamArray { elem, param } => format!("PA{}_{}", interner.resolve(*param), elem.mangle_code(interner)),
             Type::ConstValue(v) => format!("c{v}"),
-            Type::StructParam { base, params, .. } => format!(
-                "S{}__c{}",
-                interner.resolve(*base),
-                params.iter().map(|pn| interner.resolve(*pn)).collect::<Vec<_>>().join("_")
-            ),
-            Type::StructMono { base, args, .. } => {
-                if args.is_empty() {
-                    format!("S{}", interner.resolve(*base))
-                } else {
-                    format!("S{}__c{}", interner.resolve(*base), args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("_"))
+            Type::StructParam { base, type_args, params, .. } => {
+                let mut s = format!("S{}__p{}", interner.resolve(*base), params.len());
+                if !type_args.is_empty() {
+                    s.push_str("__g");
+                    s.push_str(
+                        &type_args
+                            .iter()
+                            .map(|t| t.mangle_code(interner))
+                            .collect::<Vec<_>>()
+                            .join("_"),
+                    );
                 }
+                s
+            }
+            Type::StructMono { base, type_args, args, .. } => {
+                mono_struct_mangle_code(interner.resolve(*base), type_args, args, interner)
             }
             Type::DynArray(elem) => format!("DA{}", elem.mangle_code(interner)),
             Type::Span(elem) => format!("Sp{}", elem.mangle_code(interner)),
@@ -476,13 +561,12 @@ impl Type {
             Type::ParamArray { elem, .. } => format!("TAparam_{}", elem.mangle_code(interner)),
             Type::ConstValue(_) => "LongInt".into(),
             Type::StructParam { base, .. } => format!("T{}", interner.resolve(*base)),
-            Type::StructMono { base, args, .. } => {
-                if args.is_empty() {
-                    format!("T{}", interner.resolve(*base))
-                } else {
-                    format!("T{}__c{}", interner.resolve(*base), args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("_"))
-                }
-            }
+            Type::StructMono { base, type_args, args, .. } => mono_struct_pascal_name(
+                interner.resolve(*base),
+                type_args,
+                args,
+                interner,
+            ),
             Type::DynArray(elem) => format!("TDynArr_{}", elem.mangle_code(interner)),
             Type::Span(elem) => format!("TSpan_{}", elem.mangle_code(interner)),
             Type::Ptr(elem) | Type::MutPtr(elem) => format!("TPtr_{}", elem.mangle_code(interner)),
@@ -506,6 +590,66 @@ impl Type {
             }
         }
     }
+}
+
+pub fn mono_struct_pascal_name(
+    base: &str,
+    type_args: &[Type],
+    const_args: &[u32],
+    interner: &Interner,
+) -> String {
+    let mut s = format!("T{base}");
+    if !const_args.is_empty() {
+        s.push_str("__c");
+        s.push_str(
+            &const_args
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
+    }
+    if !type_args.is_empty() {
+        s.push_str("__g");
+        s.push_str(
+            &type_args
+                .iter()
+                .map(|t| t.mangle_code(interner))
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
+    }
+    s
+}
+
+pub fn mono_struct_mangle_code(
+    base: &str,
+    type_args: &[Type],
+    const_args: &[u32],
+    interner: &Interner,
+) -> String {
+    let mut s = format!("S{base}");
+    if !const_args.is_empty() {
+        s.push_str("__c");
+        s.push_str(
+            &const_args
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
+    }
+    if !type_args.is_empty() {
+        s.push_str("__g");
+        s.push_str(
+            &type_args
+                .iter()
+                .map(|t| t.mangle_code(interner))
+                .collect::<Vec<_>>()
+                .join("_"),
+        );
+    }
+    s
 }
 
 fn align_up(offset: usize, align: usize) -> usize {

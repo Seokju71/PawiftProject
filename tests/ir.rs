@@ -2,15 +2,19 @@ use pawift::ir::{CallTarget, ConstExtra, Decl, Expr, Stmt};
 use pawift::span::Interner;
 use pawift::ty::Type;
 
-fn lower_src(src: &str) -> (Interner, pawift::ir::Unit) {
-    let mut interner = Interner::new();
-    let lex_out = pawift::lexer::lex(src, &mut interner);
+fn lower_named(interner: &mut Interner, name: &str, src: &str) -> pawift::ir::Unit {
+    let lex_out = pawift::lexer::lex(src, interner);
     assert!(lex_out.diags.is_empty(), "lex diags: {:?}", lex_out.diags);
     let parse_out = pawift::parser::parse(lex_out.tokens);
     assert!(parse_out.diags.is_empty(), "parse diags: {:?}", parse_out.diags);
-    let checked = pawift::typecheck::check(&parse_out.program, &interner);
+    let checked = pawift::typecheck::check(&parse_out.program, interner);
     assert!(checked.diags.is_empty(), "check diags: {:?}", checked.diags);
-    let unit = pawift::lower::lower("main", &parse_out.program, &checked, &interner);
+    pawift::lower::lower(name, &parse_out.program, &checked, interner)
+}
+
+fn lower_src(src: &str) -> (Interner, pawift::ir::Unit) {
+    let mut interner = Interner::new();
+    let unit = lower_named(&mut interner, "main", src);
     (interner, unit)
 }
 
@@ -120,4 +124,61 @@ func main() -> i32 {
         unit.const_extras.as_slice(),
         [ConstExtra::LocalArray { name, .. }] if name == "_c_buf_0"
     ));
+}
+
+#[test]
+fn ir_link_project_owns_aliases_and_monomorphizations() {
+    let mut interner = Interner::new();
+    let mut owner = lower_named(
+        &mut interner,
+        "a",
+        r#"
+@pub
+struct Arr<const N: i32> {
+  data: [f32; N];
+  @pub
+  func sum() -> f32 {
+    var s: f32 = 0.0f32;
+    for i: i32 in 0..<N { s = s + data[i]; }
+    return s;
+  }
+}
+func main() -> i32 {
+  var buf: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32];
+  var a: Arr<4> = Arr<4>(data: buf);
+  let r: f32 = a.sum();
+  if r == 10.0f32 { return 0; }
+  return 1;
+}
+"#,
+    );
+    let mut consumer = lower_named(
+        &mut interner,
+        "b",
+        r#"
+func helper(x: [f32; 4]) -> f32 { return x[0]; }
+func main() -> i32 { return 0; }
+"#,
+    );
+    assert_eq!(owner.struct_monos.len(), 1);
+    assert_eq!(owner.mono_method_instances.len(), 1);
+    // Move the monomorphized definitions into the consumer, pretending the
+    // owner has not instantiated them yet; global linking must route them
+    // back to the defining unit and keep the consumer's alias reference.
+    consumer.struct_monos = owner.struct_monos.clone();
+    consumer.mono_method_instances = owner.mono_method_instances.clone();
+    owner.struct_monos.clear();
+    owner.mono_method_instances.clear();
+
+    let linked = pawift::lower::link_project(vec![owner, consumer]);
+    assert_eq!(linked[0].name, "a");
+    assert_eq!(linked[0].struct_monos.len(), 1);
+    assert_eq!(linked[0].mono_method_instances.len(), 1);
+    assert!(linked[0].mono_method_instances[0].body.is_some());
+    assert!(linked[1].struct_monos.is_empty());
+    assert!(linked[1].mono_method_instances.is_empty());
+
+    assert!(linked[0].local_type_aliases.contains("TA4f32"));
+    assert!(!linked[1].local_type_aliases.contains("TA4f32"));
+    assert!(linked[1].alias_uses.iter().any(|u| u == "a"));
 }

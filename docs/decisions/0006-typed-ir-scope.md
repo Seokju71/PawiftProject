@@ -48,11 +48,12 @@ Phase 1에서 **typed HIR/MIR(이하 typed IR)**을 단계적으로 도입한다
 - `src/multiunit.rs`/`src/lib.rs`: 유닛별로 한 번 `lower()`한 뒤 `type_alias_names()`와 `emit_with_options()`에 동일 IR을 전달한다.
 - 새 테스트 `tests/ir.rs`(3개): 호출 대상·표현식 타입 해소, 모노 인스턴스 본문/const 치환/타입 별칭 사전 계산, 로컬 배열 상수 메타데이터 검증.
 
-### Phase 1b 착수 지점
+### Phase 1b 완료 (2027-01-01)
 
-- 교차 유닛 const-generic struct/메서드: 다른 유닛의 `struct_monos`/`mono_method_instances`를 IR 빌더(전역 낮은 단계)에서 모아 타입·생성자·메서드 본문을 방출 대상 유닛/소유 유닛에 배치한다.
-- 모노모픽화 자체(타입 추론·인스턴스 생성)는 아직 `typecheck.rs`에 있으므로, IR 빌더가 `CheckedProgram`의 모노 목록을 수용하는 현재 구조에서 전역 모노 수집으로 점진 이전한다.
-- 구조적 타입 별칭 전역 소유자 규칙(`alias_provider`)을 `multiunit.rs` 방출 옵션에서 IR 수준 소유권 정보로 흡수한다.
+- 교차 유닛 const-generic struct/메서드: 소비 유닛이 요청한 모노 인스턴스(`struct_monos`/`mono_method_instances`)를 `multiunit.rs`가 수집해 정의 유닛 `UnitContext` 시드(`seeded_struct_monos`/`seeded_mono_methods`)로 전달하고, 정의 유닛 재검사에서 본문·효과를 해당 유닛 문맥으로 생성한다. `lower::link_project()`가 전역 IR 단계에서 모노 타입·생성자·메서드를 정의 유닛으로 귀속하고 소비 유닛의 중복 인스턴스를 제거한다.
+- 구조적 타입 별칭 전역 소유자 규칙을 IR로 흡수: `ir::Unit::local_type_aliases`와 `alias_uses`를 전역 링크 단계에서 확정하고, 방출기는 이 정보만으로 타입 선언과 `uses`를 결정한다. `multiunit.rs`의 `alias_provider`/`skip_type_aliases`/`extra_uses`와 `EmitOptions`의 임시 필드를 제거했다.
+- 교차 유닛 const-generic struct의 생성자 프로토타입을 소유 유닛 인터페이스에 방출해 소비 유닛이 동일 FPC 타입·생성자·메서드를 사용하도록 했다.
+- 새 테스트: IR 전역 링크 소유권(`tests/ir.rs` 4번째), 교차 유닛 const-generic struct 모노 타입·생성자·메서드 FPC 실행(`tests/multiunit.rs` 14번째).
 
 ## 이유와 트레이드오프
 
@@ -64,5 +65,5 @@ Phase 1에서 **typed HIR/MIR(이하 typed IR)**을 단계적으로 도입한다
 
 - Phase 0 완료 기준: `Result` 비변형 레이아웃 + 관리형 payload, 구조적 타입 별칭 전역 소유자 규칙, `?` 전파 연산자.
 - Phase 1a 완료 기준: `cargo test` 177개 통과(FPC 포함), `make examples` 11개 통과, 골든 출력 변경 없음.
-- 다음(Phase 1b) 우선 제거 대상: `struct_monos`/`mono_method_instances`의 유닛 로컬 가정, `multiunit.rs`의 `alias_provider`/`skip_type_aliases`/`extra_uses` 임시 처리.
+- Phase 1b 완료 기준: `cargo test` 178개 통과(FPC 포함), 교차 유닛 const-generic struct 모노 타입·생성자·메서드 방출 및 전역 별칭 소유권이 IR 링크 단계에 고정됨.
 - 검증 원칙: 새 기능 추가 시 골든 갱신 근거 기록, `fpc -Sew` 경고 0 유지.

@@ -10,7 +10,8 @@ use crate::parser;
 use crate::span::{Interner, Span};
 use crate::ty::mangle_pascal_ident;
 use crate::typecheck::{
-    self, EffectSet, FnKey, ImportedFunc, ImportedUnit, UnitContext,
+    self, CheckedProgram, EffectSet, FnKey, FuncMonoKey, ImportedFunc, ImportedUnit,
+    MonoMethodKey, StructMonoKey, UnitContext,
 };
 
 pub struct ProjectOutput {
@@ -30,6 +31,118 @@ struct ParsedUnit {
     name: String,
     program: Program,
     imports: Vec<String>,
+}
+
+#[derive(Default, Clone)]
+struct MonoSeeds {
+    struct_monos: HashSet<StructMonoKey>,
+    mono_methods: HashSet<MonoMethodKey>,
+    func_monos: HashSet<FuncMonoKey>,
+}
+
+fn build_imported_unit(
+    uname: &str,
+    pu: &ParsedUnit,
+    checked: &CheckedProgram,
+) -> ImportedUnit {
+    let mut iu = ImportedUnit {
+        name: uname.to_string(),
+        ..Default::default()
+    };
+    iu.priv_names = checked.priv_names.clone();
+    for inst in &checked.mono_method_instances {
+        let key = crate::typecheck::MonoMethodKey {
+            base: inst.base,
+            method: inst.method,
+            type_args: inst.type_args.clone(),
+            const_args: inst.const_args.clone(),
+            method_args: inst.method_args.clone(),
+        };
+        if let Some(eff) = checked
+            .final_effects
+            .get(&FnKey::MonoMethod(key.clone()))
+        {
+            iu.pub_mono_method_effects.insert(key, *eff);
+        }
+    }
+    for decl in &pu.program.decls {
+        match decl {
+            Decl::Const { name, .. } if checked.pub_names.contains(name) => {
+                if let Some(ty) = checked.global_types.get(name) {
+                    iu.pub_globals.insert(*name, ty.clone());
+                }
+            }
+            Decl::Struct(s) if checked.pub_names.contains(&s.name) => {
+                if let Some(sdef) = checked.structs.get(&s.name) {
+                    iu.pub_structs.insert(s.name, sdef.clone());
+                    for m in &s.methods {
+                        let key = FnKey::Method(s.name, m.func.name);
+                        let eff = checked
+                            .final_effects
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(EffectSet::NONE);
+                        iu.pub_method_effects.insert((s.name, m.func.name), eff);
+                        if checked.rt_funcs.contains(&key) {
+                            iu.pub_method_rt.insert((s.name, m.func.name));
+                        }
+                    }
+                }
+            }
+            Decl::Enum(e) if checked.pub_names.contains(&e.name) => {
+                if let Some(edef) = checked.enums.get(&e.name) {
+                    iu.pub_enums.insert(e.name, edef.clone());
+                }
+            }
+            Decl::Interface(i) if checked.pub_names.contains(&i.name) => {
+                if let Some(idef) = checked.interfaces.get(&i.name) {
+                    iu.pub_interfaces.insert(i.name, idef.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for (decl_idx, decl) in pu.program.decls.iter().enumerate() {
+        if let Decl::Func(f) = decl {
+            if checked.pub_names.contains(&f.name) {
+                if let Some(&fid) = checked.func_decl_indices.get(&decl_idx) {
+                    let sig = &checked.func_sigs[fid];
+                    let eff = checked
+                        .final_effects
+                        .get(&FnKey::Free(fid))
+                        .copied()
+                        .unwrap_or(EffectSet::NONE);
+                    let mut mono_effects = HashMap::new();
+                    for inst in &checked.mono_instances {
+                        if inst.func_id == fid {
+                            if let Some(meff) = checked
+                                .final_effects
+                                .get(&FnKey::Mono(fid, inst.type_args.clone()))
+                            {
+                                mono_effects.insert(inst.type_args.clone(), *meff);
+                            }
+                        }
+                    }
+                    iu.pub_funcs.insert(
+                        f.name,
+                        ImportedFunc {
+                            name: f.name,
+                            mangled_name: sig.mangled_name.clone(),
+                            params: sig.params.clone(),
+                            ret: sig.ret.clone(),
+                            is_realtime: sig.is_realtime,
+                            effects: eff,
+                            generics: sig.generics.clone(),
+                            const_generics: sig.const_generics.clone(),
+                            gen_order: sig.gen_order.clone(),
+                            mono_effects,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    iu
 }
 
 pub fn compile_project(
@@ -224,49 +337,166 @@ where
         };
     }
 
-    // Typecheck in topological order & enforce global public mangled-name uniqueness (U2, E0444)
-    let mut imported_map: HashMap<String, ImportedUnit> = HashMap::new();
-    let mut global_pub_mangled: HashMap<String, String> = HashMap::new(); // lower(mangled) -> unit_name
-    let mut emitted_units: Vec<(String, String)> = Vec::new();
-    // Structural type aliases (Result/Optional/Span/...) must have a single
-    // FPC declaration across units, otherwise identical source types become
-    // distinct Pascal types. The first unit that needs an alias owns it;
-    // later units reference the owner's declaration and add it to `uses`.
-    let mut alias_provider: HashMap<String, String> = HashMap::new();
-
+    // Owner unit for each @pub struct, used to route cross-unit
+    // monomorphization requests to the defining unit.
+    let mut pub_struct_owner: HashMap<crate::span::Sym, String> = HashMap::new();
     for uname in &topo_order {
-        let pu = &parsed[uname];
-        let mut ctx_imports = HashMap::new();
-        for dep in &pu.imports {
-            if let Some(iu) = imported_map.get(dep) {
-                ctx_imports.insert(dep.clone(), iu.clone());
+        for decl in &parsed[uname].program.decls {
+            if let Decl::Struct(s) = decl {
+                if s.attrs
+                    .iter()
+                    .any(|a| interner.resolve(a.name) == "pub")
+                {
+                    pub_struct_owner
+                        .entry(s.name)
+                        .or_insert_with(|| uname.clone());
+                }
             }
         }
-        let ctx = UnitContext {
-            unit_name: uname.clone(),
-            is_root: uname == root_name,
-            imports: ctx_imports,
-        };
+    }
 
-        let checked = typecheck::check_with_context(&pu.program, &interner, &ctx);
+    // Typecheck in topological order, iterating until cross-unit
+    // monomorphization requests are instantiated in their owner units.
+    let mut seeds: HashMap<String, MonoSeeds> = HashMap::new();
+    let mut checked_map: HashMap<String, CheckedProgram> = HashMap::new();
+    let mut imported_map: HashMap<String, ImportedUnit> = HashMap::new();
+    for _round in 0..16 {
+        imported_map.clear();
+        let mut round_checked: HashMap<String, CheckedProgram> = HashMap::new();
+        for uname in &topo_order {
+            let pu = &parsed[uname];
+            let mut ctx_imports = HashMap::new();
+            for dep in &pu.imports {
+                if let Some(iu) = imported_map.get(dep) {
+                    ctx_imports.insert(dep.clone(), iu.clone());
+                }
+            }
+            let seed = seeds.get(uname).cloned().unwrap_or_default();
+            let mut seeded_struct_monos: Vec<_> =
+                seed.struct_monos.into_iter().collect();
+            seeded_struct_monos.sort_by_key(|k| {
+                (k.base.0, k.const_args.clone(), format!("{:?}", k.type_args))
+            });
+            let mut seeded_mono_methods: Vec<_> =
+                seed.mono_methods.into_iter().collect();
+            seeded_mono_methods.sort_by_key(|k| {
+                (
+                    k.base.0,
+                    k.method.0,
+                    k.const_args.clone(),
+                    format!("{:?}", k.type_args),
+                    format!("{:?}", k.method_args),
+                )
+            });
+            let mut seeded_func_monos: Vec<_> =
+                seed.func_monos.into_iter().collect();
+            seeded_func_monos.sort_by_key(|k| {
+                (k.name.0, format!("{:?}", k.type_args))
+            });
+            let ctx = UnitContext {
+                unit_name: uname.clone(),
+                is_root: uname == root_name,
+                imports: ctx_imports,
+                seeded_struct_monos,
+                seeded_mono_methods,
+                seeded_func_monos,
+            };
+
+            let checked = typecheck::check_with_context(&pu.program, &interner, &ctx);
+            let iu = build_imported_unit(uname, pu, &checked);
+            imported_map.insert(uname.clone(), iu);
+            round_checked.insert(uname.clone(), checked);
+        }
+
+        let mut next = seeds.clone();
+        let mut changed = false;
+        for uname in &topo_order {
+            let pu = &parsed[uname];
+            let local_structs: HashSet<crate::span::Sym> = pu
+                .program
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    Decl::Struct(s) => Some(s.name),
+                    _ => None,
+                })
+                .collect();
+            let checked = &round_checked[uname];
+            for mono in &checked.struct_monos {
+                if local_structs.contains(&mono.base) {
+                    continue;
+                }
+                if let Some(owner) = pub_struct_owner.get(&mono.base) {
+                    if owner != uname {
+                        if next
+                            .entry(owner.clone())
+                            .or_default()
+                            .struct_monos
+                            .insert(StructMonoKey {
+                                base: mono.base,
+                                type_args: mono.type_args.clone(),
+                                const_args: mono.args.clone(),
+                            })
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for inst in &checked.mono_method_instances {
+                if local_structs.contains(&inst.base) {
+                    continue;
+                }
+                if let Some(owner) = pub_struct_owner.get(&inst.base) {
+                    if owner != uname {
+                        if next
+                            .entry(owner.clone())
+                            .or_default()
+                            .mono_methods
+                            .insert(MonoMethodKey {
+                                base: inst.base,
+                                method: inst.method,
+                                type_args: inst.type_args.clone(),
+                                const_args: inst.const_args.clone(),
+                                method_args: inst.method_args.clone(),
+                            })
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (owner, key) in &checked.requested_func_monos {
+                if owner != uname
+                    && next
+                        .entry(owner.clone())
+                        .or_default()
+                        .func_monos
+                        .insert(key.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+        checked_map = round_checked;
+        seeds = next;
+        if !changed {
+            break;
+        }
+    }
+
+    // Collect diagnostics in topological order and enforce global public
+    // mangled-name uniqueness (U2, E0444).
+    let mut global_pub_mangled: HashMap<String, String> = HashMap::new(); // lower(mangled) -> unit_name
+    let mut emitted_units: Vec<(String, String)> = Vec::new();
+    for uname in &topo_order {
+        let pu = &parsed[uname];
+        let checked = &checked_map[uname];
         for d in &checked.diags {
             diags.push((uname.clone(), d.clone()));
         }
-
-        // Build ImportedUnit for downstream dependents & check U2 (E0444)
-        let mut iu = ImportedUnit {
-            name: uname.clone(),
-            ..Default::default()
-        };
-        iu.priv_names = checked.priv_names.clone();
-
         for decl in &pu.program.decls {
             match decl {
-                Decl::Const { name, .. } if checked.pub_names.contains(name) => {
-                    if let Some(ty) = checked.global_types.get(name) {
-                        iu.pub_globals.insert(*name, ty.clone());
-                    }
-                }
                 Decl::Struct(s) if checked.pub_names.contains(&s.name) => {
                     let mangled = format!("T{}", interner.resolve(s.name)).to_ascii_lowercase();
                     if let Some(prev_unit) = global_pub_mangled.get(&mangled) {
@@ -285,21 +515,6 @@ where
                         }
                     } else {
                         global_pub_mangled.insert(mangled, uname.clone());
-                    }
-                    if let Some(sdef) = checked.structs.get(&s.name) {
-                        iu.pub_structs.insert(s.name, sdef.clone());
-                        for m in &s.methods {
-                            let key = FnKey::Method(s.name, m.func.name);
-                            let eff = checked
-                                .final_effects
-                                .get(&key)
-                                .copied()
-                                .unwrap_or(EffectSet::NONE);
-                            iu.pub_method_effects.insert((s.name, m.func.name), eff);
-                            if checked.rt_funcs.contains(&key) {
-                                iu.pub_method_rt.insert((s.name, m.func.name));
-                            }
-                        }
                     }
                 }
                 Decl::Enum(e) if checked.pub_names.contains(&e.name) => {
@@ -320,14 +535,6 @@ where
                         }
                     } else {
                         global_pub_mangled.insert(mangled, uname.clone());
-                    }
-                    if let Some(edef) = checked.enums.get(&e.name) {
-                        iu.pub_enums.insert(e.name, edef.clone());
-                    }
-                }
-                Decl::Interface(i) if checked.pub_names.contains(&i.name) => {
-                    if let Some(idef) = checked.interfaces.get(&i.name) {
-                        iu.pub_interfaces.insert(i.name, idef.clone());
                     }
                 }
                 Decl::Func(f) if checked.pub_names.contains(&f.name) => {
@@ -354,60 +561,22 @@ where
                 _ => {}
             }
         }
+    }
 
-        for (decl_idx, decl) in pu.program.decls.iter().enumerate() {
-            if let Decl::Func(f) = decl {
-                if checked.pub_names.contains(&f.name) {
-                    if let Some(&fid) = checked.func_decl_indices.get(&decl_idx) {
-                        let sig = &checked.func_sigs[fid];
-                        let eff = checked
-                            .final_effects
-                            .get(&FnKey::Free(fid))
-                            .copied()
-                            .unwrap_or(EffectSet::NONE);
-                        iu.pub_funcs.insert(
-                            f.name,
-                            ImportedFunc {
-                                name: f.name,
-                                mangled_name: sig.mangled_name.clone(),
-                                params: sig.params.clone(),
-                                ret: sig.ret.clone(),
-                                is_realtime: sig.is_realtime,
-                                effects: eff,
-                            },
-                        );
-                    }
-                }
-            }
+    if emit_code && !diags.iter().any(|(_, d)| d.severity == Severity::Error) {
+        let mut unit_irs = Vec::new();
+        for uname in &topo_order {
+            let pu = &parsed[uname];
+            let checked = &checked_map[uname];
+            unit_irs.push(crate::lower::lower(&pu.name, &pu.program, checked, &interner));
         }
-
-        imported_map.insert(uname.clone(), iu);
-
-        if emit_code && !diags.iter().any(|(_, d)| d.severity == Severity::Error) {
-            let unit_ir = crate::lower::lower(&pu.name, &pu.program, &checked, &interner);
-            let own_aliases = unit_ir.type_alias_names();
-            let mut skip_type_aliases: HashSet<String> = HashSet::new();
-            let mut extra_uses: Vec<String> = Vec::new();
-            for alias in &own_aliases {
-                if let Some(provider) = alias_provider.get(alias) {
-                    skip_type_aliases.insert(alias.clone());
-                    if provider != uname && !pu.imports.contains(provider) && !extra_uses.contains(provider) {
-                        extra_uses.push(provider.clone());
-                    }
-                }
-            }
-            for alias in &own_aliases {
-                if !skip_type_aliases.contains(alias) {
-                    alias_provider.insert(alias.clone(), uname.clone());
-                }
-            }
+        let unit_irs = crate::lower::link_project(unit_irs);
+        for unit_ir in &unit_irs {
             let opts = EmitOptions {
                 use_visibility: true,
-                skip_type_aliases,
-                extra_uses,
             };
-            let pas = emit::emit_with_options(&unit_ir, &interner, &opts);
-            emitted_units.push((pu.name.clone(), pas));
+            let pas = emit::emit_with_options(unit_ir, &interner, &opts);
+            emitted_units.push((unit_ir.name.clone(), pas));
         }
     }
 

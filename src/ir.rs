@@ -20,6 +20,10 @@ pub enum CallTarget {
         mangled_name: String,
         is_realtime: bool,
     },
+    Method {
+        name: String,
+        is_realtime: bool,
+    },
     DynMethod {
         iface: Sym,
         method: Sym,
@@ -105,8 +109,8 @@ pub struct ExprMeta {
     pub ty: Type,
     /// For an implicit `T -> T?` coercion, the inner type `T`.
     pub implicit_wrap: Option<Type>,
-    /// Resolved dynamic-interface cast: (struct_sym, iface_sym).
-    pub dyn_cast: Option<(Sym, Sym)>,
+    /// Resolved dynamic-interface cast: (receiver struct type, iface_sym).
+    pub dyn_cast: Option<(Type, Sym)>,
     /// Local array-literal constant substitution (e.g. `_c_buf_0`).
     pub local_const: Option<String>,
     /// Resolved call target for `Call` expressions.
@@ -433,6 +437,7 @@ pub struct FuncDecl {
 #[derive(Debug, Clone)]
 pub struct MethodDecl {
     pub name: Sym,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<(Sym, Passing, Type)>,
     pub ret: Type,
     pub is_mutating: bool,
@@ -452,7 +457,7 @@ pub struct StructDecl {
     pub methods: Vec<MethodDecl>,
     pub align: Option<u32>,
     pub is_pub: bool,
-    pub is_const_generic: bool,
+    pub is_generic: bool,
     pub span: Span,
 }
 
@@ -523,8 +528,10 @@ pub enum Decl {
 pub struct StructMonoDef {
     pub pascal_name: String,
     pub base: Sym,
+    pub type_args: Vec<Type>,
     pub args: Vec<u32>,
     pub fields: Vec<(Sym, Type)>,
+    pub ifaces: Vec<Sym>,
     pub is_pub: bool,
 }
 
@@ -532,7 +539,10 @@ pub struct StructMonoDef {
 pub struct MonoMethodInstance {
     pub base: Sym,
     pub method: Sym,
+    pub type_args: Vec<Type>,
     pub const_args: Vec<u32>,
+    pub method_args: Vec<Type>,
+    pub pascal_method: String,
     pub pascal_type: String,
     pub params: Vec<(Sym, Passing, Type)>,
     pub ret: Type,
@@ -593,13 +603,21 @@ pub struct Unit {
     pub enum_defs: HashMap<Sym, EnumDef>,
     pub interface_defs: HashMap<Sym, InterfaceDef>,
     pub struct_monos: Vec<StructMonoDef>,
+    /// Interface metadata for monomorphic struct types owned by other units
+    /// but referenced here (used to emit local dyn thunks/vtables).
+    pub imported_mono_ifaces: HashMap<String, Vec<Sym>>,
     pub mono_instances: Vec<MonoInstance>,
     pub mono_method_instances: Vec<MonoMethodInstance>,
     pub fn_lits: Vec<FnLit>,
     pub exports: Vec<ExportInfo>,
     pub bitcasts: Vec<(Type, Type)>,
     pub const_extras: Vec<ConstExtra>,
-    // Precomputed structural type aliases.
+    // Precomputed structural type aliases. The maps hold every alias this
+    // unit needs; `local_type_aliases` records the subset this unit declares
+    // as the global owner of that FPC type. `alias_uses` lists transitive
+    // provider units needed in the `uses` clause.
+    pub local_type_aliases: HashSet<String>,
+    pub alias_uses: Vec<String>,
     pub array_types: BTreeMap<String, (u32, String)>,
     pub opt_types: BTreeMap<String, Type>,
     pub ptr_types: BTreeMap<String, Type>,
@@ -611,7 +629,9 @@ pub struct Unit {
 }
 
 impl Unit {
-    /// Names of structural type aliases this unit declares (excluding runtime-shared).
+    /// Names of all structural type aliases this unit references (excluding
+    /// runtime-shared aliases). Global linking decides which subset this unit
+    /// actually declares in `local_type_aliases`.
     pub fn type_alias_names(&self) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for k in self.array_types.keys() {

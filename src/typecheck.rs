@@ -4,7 +4,8 @@ use crate::ast::*;
 use crate::diag::Diag;
 use crate::span::{Interner, Span, Sym};
 use crate::ty::{
-    mangle_pascal_ident, EnumDef, InterfaceDef, InterfaceMethodSig, MethodSig, StructDef, Type,
+    mangle_pascal_ident, mono_struct_pascal_name, EnumDef, InterfaceDef, InterfaceMethodSig,
+    MethodSig, StructDef, Type,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +39,7 @@ pub struct ImportedUnit {
     pub pub_funcs: HashMap<Sym, ImportedFunc>,
     pub pub_globals: HashMap<Sym, Type>,
     pub pub_method_effects: HashMap<(Sym, Sym), EffectSet>,
+    pub pub_mono_method_effects: HashMap<MonoMethodKey, EffectSet>,
     pub pub_method_rt: HashSet<(Sym, Sym)>,
     pub priv_names: HashSet<Sym>,
 }
@@ -50,6 +52,17 @@ pub struct ImportedFunc {
     pub ret: Type,
     pub is_realtime: bool,
     pub effects: EffectSet,
+    pub generics: Vec<(Sym, Option<Sym>)>,
+    pub const_generics: Vec<(Sym, Option<Sym>)>,
+    pub gen_order: Vec<Sym>,
+    /// Instantiated effect sets keyed by resolved generic arguments.
+    pub mono_effects: HashMap<Vec<Type>, EffectSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncMonoKey {
+    pub name: Sym,
+    pub type_args: Vec<Type>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +70,28 @@ pub struct UnitContext {
     pub unit_name: String,
     pub is_root: bool,
     pub imports: HashMap<String, ImportedUnit>,
+    /// Cross-unit generic struct monomorphizations requested by dependents;
+    /// instantiated in the defining unit so the body is checked and lowered
+    /// in its owner context.
+    pub seeded_struct_monos: Vec<StructMonoKey>,
+    pub seeded_mono_methods: Vec<MonoMethodKey>,
+    pub seeded_func_monos: Vec<FuncMonoKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StructMonoKey {
+    pub base: Sym,
+    pub type_args: Vec<Type>,
+    pub const_args: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MonoMethodKey {
+    pub base: Sym,
+    pub method: Sym,
+    pub type_args: Vec<Type>,
+    pub const_args: Vec<u32>,
+    pub method_args: Vec<Type>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,7 +99,7 @@ pub enum FnKey {
     Free(FuncId),
     Mono(FuncId, Vec<Type>),
     Method(Sym, Sym),
-    MonoMethod { base: Sym, method: Sym, args: Vec<u32> },
+    MonoMethod(MonoMethodKey),
     ExtMethod(Type, Sym),
     FnLit(usize),
 }
@@ -108,6 +143,7 @@ pub struct ExtMethodSig {
 pub struct StructMonoDef {
     pub pascal_name: String,
     pub base: Sym,
+    pub type_args: Vec<Type>,
     pub args: Vec<u32>,
     pub fields: Vec<(Sym, Type)>,
 }
@@ -116,7 +152,10 @@ pub struct StructMonoDef {
 pub struct MonoMethodInstance {
     pub base: Sym,
     pub method: Sym,
+    pub type_args: Vec<Type>,
     pub const_args: Vec<u32>,
+    pub method_args: Vec<Type>,
+    pub pascal_method: String,
     pub pascal_type: String,
     pub params: Vec<(Sym, Passing, Type)>,
     pub ret: Type,
@@ -157,16 +196,24 @@ pub struct CheckedProgram {
     pub uses_pointermath: bool,
     pub uses_sysutils: bool,
     pub call_targets: HashMap<(u32, u32), CallTarget>,
-    pub dyn_casts: HashMap<(u32, u32), (Sym, Sym)>, // cast span -> (struct_sym, iface_sym)
+    pub fn_call_targets: HashMap<(FnKey, u32, u32), CallTarget>,
+    pub dyn_casts: HashMap<(u32, u32), (Type, Sym)>, // cast span -> (receiver type, iface_sym)
+    pub fn_dyn_casts: HashMap<(FnKey, u32, u32), (Type, Sym)>,
     pub implicit_wraps: HashMap<(u32, u32), Type>,  // expr span -> inner type T for TOpt_T_some
+    pub fn_implicit_wraps: HashMap<(FnKey, u32, u32), Type>,
     pub bitcasts: Vec<(Type, Type)>,                // (dst, src) in first-use order
     pub expr_types: HashMap<(u32, u32), Type>,
+    pub fn_expr_types: HashMap<(FnKey, u32, u32), Type>,
     pub local_types: HashMap<(FnKey, Sym), Type>,
     pub local_decl_types: HashMap<(u32, u32), Type>,
+    pub fn_local_decl_types: HashMap<(FnKey, u32, u32), Type>,
     pub rt_funcs: HashSet<FnKey>,
     pub pub_names: HashSet<Sym>,
     pub priv_names: HashSet<Sym>,
     pub final_effects: HashMap<FnKey, EffectSet>,
+    /// Imported generic function instantiations requested by this unit's
+    /// call sites: (owner unit, key). Used by multi-unit seed propagation.
+    pub requested_func_monos: Vec<(String, FuncMonoKey)>,
     pub diags: Vec<Diag>,
 }
 
@@ -213,6 +260,7 @@ pub fn check(program: &Program, interner: &Interner) -> CheckedProgram {
         unit_name: String::new(),
         is_root: true,
         imports: HashMap::new(),
+        ..UnitContext::default()
     })
 }
 
@@ -255,18 +303,24 @@ pub fn check_with_context(
         uses_sysutils: false,
         in_unsafe: false,
         call_targets: HashMap::new(),
+        fn_call_targets: HashMap::new(),
         dyn_casts: HashMap::new(),
+        fn_dyn_casts: HashMap::new(),
         implicit_wraps: HashMap::new(),
+        fn_implicit_wraps: HashMap::new(),
         bitcasts: Vec::new(),
         expr_types: HashMap::new(),
+        fn_expr_types: HashMap::new(),
         local_types: HashMap::new(),
         local_decl_types: HashMap::new(),
+        fn_local_decl_types: HashMap::new(),
         rt_funcs: HashSet::new(),
         pub_names: HashSet::new(),
         priv_names: HashSet::new(),
         fn_direct_effects: HashMap::new(),
         fn_callees: HashMap::new(),
         fn_direct_global_muts: HashMap::new(),
+        requested_func_monos: Vec::new(),
         borrow_call_sites: Vec::new(),
         fn_spans: HashMap::new(),
         final_effects: HashMap::new(),
@@ -305,16 +359,22 @@ pub fn check_with_context(
         uses_pointermath: tc.uses_pointermath,
         uses_sysutils: tc.uses_sysutils,
         call_targets: tc.call_targets,
+        fn_call_targets: tc.fn_call_targets,
         dyn_casts: tc.dyn_casts,
+        fn_dyn_casts: tc.fn_dyn_casts,
         implicit_wraps: tc.implicit_wraps,
+        fn_implicit_wraps: tc.fn_implicit_wraps,
         bitcasts: tc.bitcasts,
         expr_types: tc.expr_types,
+        fn_expr_types: tc.fn_expr_types,
         local_types: tc.local_types,
         local_decl_types: tc.local_decl_types,
+        fn_local_decl_types: tc.fn_local_decl_types,
         rt_funcs: tc.rt_funcs,
         pub_names: tc.pub_names,
         priv_names: tc.priv_names,
         final_effects: tc.final_effects,
+        requested_func_monos: tc.requested_func_monos,
         diags: tc.diags,
     }
 }
@@ -339,11 +399,11 @@ struct TypeChecker<'a> {
     export_names: HashSet<String>,
     mono_instances: Vec<MonoInstance>,
     mono_method_instances: Vec<MonoMethodInstance>,
-    mono_method_map: HashMap<(Sym, Sym, Vec<u32>), usize>,
+    mono_method_map: HashMap<MonoMethodKey, usize>,
     method_decls: HashMap<(Sym, Sym), MethodDecl>,
     mono_map: HashMap<(FuncId, Vec<Type>), usize>,
     struct_mono_defs: Vec<StructMonoDef>,
-    struct_mono_map: HashMap<(Sym, Vec<u32>), usize>,
+    struct_mono_map: HashMap<StructMonoKey, usize>,
     current_const_params: Vec<Sym>,
     current_const_subst: HashMap<Sym, u32>,
     fn_lits: Vec<HoistedFnLit>,
@@ -353,18 +413,24 @@ struct TypeChecker<'a> {
     uses_sysutils: bool,
     in_unsafe: bool,
     call_targets: HashMap<(u32, u32), CallTarget>,
-    dyn_casts: HashMap<(u32, u32), (Sym, Sym)>,
+    fn_call_targets: HashMap<(FnKey, u32, u32), CallTarget>,
+    dyn_casts: HashMap<(u32, u32), (Type, Sym)>,
+    fn_dyn_casts: HashMap<(FnKey, u32, u32), (Type, Sym)>,
     implicit_wraps: HashMap<(u32, u32), Type>,
+    fn_implicit_wraps: HashMap<(FnKey, u32, u32), Type>,
     bitcasts: Vec<(Type, Type)>,
     expr_types: HashMap<(u32, u32), Type>,
+    fn_expr_types: HashMap<(FnKey, u32, u32), Type>,
     local_types: HashMap<(FnKey, Sym), Type>,
     local_decl_types: HashMap<(u32, u32), Type>,
+    fn_local_decl_types: HashMap<(FnKey, u32, u32), Type>,
     rt_funcs: HashSet<FnKey>,
     pub_names: HashSet<Sym>,
     priv_names: HashSet<Sym>,
     fn_direct_effects: HashMap<FnKey, EffectSet>,
     fn_callees: HashMap<FnKey, HashSet<FnKey>>,
     fn_direct_global_muts: HashMap<FnKey, HashSet<Sym>>,
+    requested_func_monos: Vec<(String, FuncMonoKey)>,
     borrow_call_sites: Vec<BorrowCallSite>,
     fn_spans: HashMap<FnKey, Span>,
     final_effects: HashMap<FnKey, EffectSet>,
@@ -457,20 +523,30 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.priv_names.insert(s.name);
                     }
+                    let mut type_params = Vec::new();
+                    let mut type_param_constraints = Vec::new();
                     let mut const_params = Vec::new();
+                    let mut generic_order = Vec::new();
                     for gp in &s.generics {
+                        generic_order.push((gp.name, gp.is_const));
                         if gp.is_const {
+                            if let Some(c) = gp.constraint {
+                                let cs = self.interner.resolve(c);
+                                if !matches!(cs, "i32" | "u32" | "i64" | "u64") {
+                                    self.error(
+                                        "E0452",
+                                        format!(
+                                            "const generic '{}' must be constrained by an integer type",
+                                            self.interner.resolve(gp.name)
+                                        ),
+                                        gp.span,
+                                    );
+                                }
+                            }
                             const_params.push(gp.name);
                         } else {
-                            self.error(
-                                "E0452",
-                                format!(
-                                    "generic struct '{}' type parameter '{}' is not supported; only const parameters (e.g. <const N: i32>) are supported on structs",
-                                    self.interner.resolve(s.name),
-                                    self.interner.resolve(gp.name)
-                                ),
-                                gp.span,
-                            );
+                            type_params.push(gp.name);
+                            type_param_constraints.push(gp.constraint);
                         }
                     }
                     self.structs.insert(
@@ -480,7 +556,12 @@ impl<'a> TypeChecker<'a> {
                             ifaces: s.ifaces.clone(),
                             fields: Vec::new(),
                             methods: HashMap::new(),
+                            type_params,
+                            type_param_constraints,
                             const_params,
+                            generic_order,
+                            is_send: self.has_attr(&s.attrs, "send"),
+                            is_sync: self.has_attr(&s.attrs, "sync"),
                         },
                     );
                 }
@@ -516,6 +597,53 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // Pass 1b pre-pass: resolve struct field types first so that generic
+        // structs referenced by later function/method signatures (or by other
+        // struct fields) already carry populated field types. Repeat up to N
+        // times to settle forward references between structs.
+        let struct_decls: Vec<StructDecl> = program
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Struct(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        for _ in 0..struct_decls.len().max(1) {
+            for s in &struct_decls {
+                let struct_const_params: Vec<Sym> = s
+                    .generics
+                    .iter()
+                    .filter(|g| g.is_const)
+                    .map(|g| g.name)
+                    .collect();
+                let struct_type_env: HashMap<Sym, Option<Sym>> = s
+                    .generics
+                    .iter()
+                    .filter(|g| !g.is_const)
+                    .map(|g| (g.name, g.constraint))
+                    .collect();
+                let saved_const_params = std::mem::replace(
+                    &mut self.current_const_params,
+                    struct_const_params,
+                );
+                let saved_genv = std::mem::replace(
+                    &mut self.current_generic_env,
+                    struct_type_env,
+                );
+                let mut fields = Vec::new();
+                for f in &s.fields {
+                    let ft = self.resolve_type(&f.ty);
+                    fields.push((f.name, ft));
+                }
+                self.current_const_params = saved_const_params;
+                self.current_generic_env = saved_genv;
+                if let Some(def) = self.structs.get_mut(&s.name) {
+                    def.fields = fields;
+                }
             }
         }
 
@@ -568,13 +696,19 @@ impl<'a> TypeChecker<'a> {
                         .filter(|g| g.is_const)
                         .map(|g| g.name)
                         .collect();
-                    // Methods on const-generic structs are monomorphized per
-                    // const-argument tuple at call sites (see
-                    // instantiate_mono_method); only method-level generics
-                    // and interface conformance remain E0452 (below / pass 1d).
+                    let struct_type_env: HashMap<Sym, Option<Sym>> = s
+                        .generics
+                        .iter()
+                        .filter(|g| !g.is_const)
+                        .map(|g| (g.name, g.constraint))
+                        .collect();
                     let saved_const_params = std::mem::replace(
                         &mut self.current_const_params,
                         struct_const_params.clone(),
+                    );
+                    let saved_genv = std::mem::replace(
+                        &mut self.current_generic_env,
+                        struct_type_env.clone(),
                     );
                     let mut fields = Vec::new();
                     for f in &s.fields {
@@ -591,21 +725,50 @@ impl<'a> TypeChecker<'a> {
                         }
                         fields.push((f.name, ft));
                     }
-                    // Keep the struct's const params active while resolving
-                    // method signatures so e.g. `-> Arr<N>` becomes StructParam.
+                    // Publish fields before resolving method signatures so that
+                    // symbolic generic struct types like `Vec<T>` capture
+                    // substituted field types instead of an empty field list.
+                    if let Some(def) = self.structs.get_mut(&s.name) {
+                        def.fields = fields.clone();
+                    }
                     let mut methods = HashMap::new();
                     for m in &s.methods {
-                        if !struct_const_params.is_empty() && !m.func.generics.is_empty() {
-                            self.error(
-                                "E0452",
-                                format!(
-                                    "method '{}' on const-generic struct '{}' cannot have its own generic parameters",
-                                    self.interner.resolve(m.func.name),
-                                    self.interner.resolve(s.name)
-                                ),
-                                m.span,
-                            );
+                        let mut generics = Vec::new();
+                        let mut const_generics = Vec::new();
+                        let mut gen_order = Vec::new();
+                        let mut method_type_env = struct_type_env.clone();
+                        let mut method_const_params = struct_const_params.clone();
+                        for gp in &m.func.generics {
+                            gen_order.push(gp.name);
+                            if gp.is_const {
+                                if let Some(c) = gp.constraint {
+                                    let cs = self.interner.resolve(c);
+                                    if !matches!(cs, "i32" | "u32" | "i64" | "u64") {
+                                        self.error(
+                                            "E0452",
+                                            format!(
+                                                "const generic '{}' must be constrained by an integer type",
+                                                self.interner.resolve(gp.name)
+                                            ),
+                                            gp.span,
+                                        );
+                                    }
+                                }
+                                const_generics.push((gp.name, gp.constraint));
+                                method_const_params.push(gp.name);
+                            } else {
+                                generics.push((gp.name, gp.constraint));
+                                method_type_env.insert(gp.name, gp.constraint);
+                            }
                         }
+                        let saved_m_genv = std::mem::replace(
+                            &mut self.current_generic_env,
+                            method_type_env,
+                        );
+                        let saved_m_cparams = std::mem::replace(
+                            &mut self.current_const_params,
+                            method_const_params,
+                        );
                         if m.func.body.is_some() {
                             self.method_decls.insert((s.name, m.func.name), m.clone());
                         }
@@ -623,6 +786,8 @@ impl<'a> TypeChecker<'a> {
                             }
                             None => Type::Unit,
                         };
+                        self.current_generic_env = saved_m_genv;
+                        self.current_const_params = saved_m_cparams;
                         let is_realtime = self.has_attr(&m.attrs, "realtime");
                         let is_cold = self.has_attr(&m.attrs, "cold");
                         let is_inline = self.has_attr(&m.attrs, "inline");
@@ -641,10 +806,14 @@ impl<'a> TypeChecker<'a> {
                                 is_inline,
                                 params,
                                 ret,
+                                generics,
+                                const_generics,
+                                gen_order,
                             },
                         );
                     }
                     self.current_const_params = saved_const_params;
+                    self.current_generic_env = saved_genv;
                     if let Some(def) = self.structs.get_mut(&s.name) {
                         def.fields = fields;
                         def.methods = methods;
@@ -703,6 +872,17 @@ impl<'a> TypeChecker<'a> {
                         self.global_thread_local.insert(*name);
                     }
                     let resolved = self.resolve_type(ty);
+                    if is_shared && !self.type_is_sync(&resolved) {
+                        self.error(
+                            "E0454",
+                            format!(
+                                "@shared global '{}' has type '{}' which is not Sync; use a scalar or @sync-marked struct (asserting internal synchronization)",
+                                self.interner.resolve(*name),
+                                resolved
+                            ),
+                            *span,
+                        );
+                    }
                     self.global_types.insert(*name, resolved);
                     self.global_mut.insert(*name, true);
                 }
@@ -928,17 +1108,6 @@ impl<'a> TypeChecker<'a> {
         for ssym in struct_syms {
             let sdef = self.structs[&ssym].clone();
             for &isym in &sdef.ifaces {
-                if !sdef.const_params.is_empty() {
-                    self.error(
-                        "E0452",
-                        format!(
-                            "interface conformance on const-generic struct '{}' is not yet supported",
-                            self.interner.resolve(ssym)
-                        ),
-                        Span::default(),
-                    );
-                    continue;
-                }
                 let idef = match self.interfaces.get(&isym).cloned() {
                     Some(d) => d,
                     None => {
@@ -1014,16 +1183,21 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 Decl::Struct(s) => {
-                    // Const-generic struct methods are checked per
-                    // monomorphization (instantiate_mono_method), not as a
-                    // single template body.
-                    let is_const_generic = self
+                    // Methods on generic structs and generic methods are
+                    // checked per monomorphization (instantiate_mono_method),
+                    // not as a single template body.
+                    let is_generic_struct = self
                         .structs
                         .get(&s.name)
-                        .map(|d| !d.const_params.is_empty())
+                        .map(|d| {
+                            !d.const_params.is_empty() || !d.type_params.is_empty()
+                        })
                         .unwrap_or(false);
-                    if !is_const_generic {
+                    if !is_generic_struct {
                         for m in &s.methods {
+                            if !m.func.generics.is_empty() {
+                                continue;
+                            }
                             if let Some(body) = &m.func.body {
                                 self.check_method(s.name, m, body);
                             }
@@ -1065,6 +1239,76 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Instantiate cross-unit requested const-generic structs/methods in
+        // the defining unit so bodies are checked with the owner's context.
+        let seeded_structs = self.ctx.seeded_struct_monos.clone();
+        for key in seeded_structs {
+            if self.structs.contains_key(&key.base) {
+                self.instantiate_struct_mono(key.base, key.type_args, key.const_args);
+            }
+        }
+        let seeded_methods = self.ctx.seeded_mono_methods.clone();
+        for key in seeded_methods {
+            if self.structs.contains_key(&key.base) {
+                self.instantiate_mono_method(
+                    key.base,
+                    key.method,
+                    key.type_args,
+                    key.const_args,
+                    key.method_args,
+                );
+            }
+        }
+        let seeded_funcs = self.ctx.seeded_func_monos.clone();
+        for key in seeded_funcs {
+            if let Some(fids) = self.func_by_name.get(&key.name).cloned() {
+                for fid in fids {
+                    let sig = self.func_sigs[fid].clone();
+                    if sig.gen_order.is_empty() || sig.gen_order.len() != key.type_args.len() {
+                        continue;
+                    }
+                    let mut subst: HashMap<Sym, Type> = HashMap::new();
+                    let mut cmap: HashMap<Sym, u32> = HashMap::new();
+                    let mut ok = true;
+                    for (gname, arg) in sig.gen_order.iter().zip(key.type_args.iter()) {
+                        if sig.const_generics.iter().any(|(cn, _)| cn == gname) {
+                            match arg {
+                                Type::ConstValue(v) if *v >= 1 => {
+                                    cmap.insert(*gname, *v);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            if matches!(arg, Type::ConstValue(_)) {
+                                ok = false;
+                                break;
+                            }
+                            subst.insert(*gname, arg.clone());
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let params: Vec<(Sym, Passing, Type)> = sig
+                        .params
+                        .iter()
+                        .map(|(n, p, t)| {
+                            (
+                                *n,
+                                *p,
+                                t.substitute(&subst).substitute_consts(&cmap),
+                            )
+                        })
+                        .collect();
+                    let ret = sig.ret.substitute(&subst).substitute_consts(&cmap);
+                    self.instantiate_mono(fid, key.type_args.clone(), params, ret);
+                }
             }
         }
 
@@ -1175,8 +1419,20 @@ impl<'a> TypeChecker<'a> {
     fn type_uses_private(&self, ty: &Type) -> bool {
         match ty {
             Type::Struct(s) | Type::Enum(s) | Type::DynInterface(s) => self.priv_names.contains(s),
+            Type::StructMono { base, type_args, .. }
+            | Type::StructParam { base, type_args, .. } => {
+                self.priv_names.contains(base)
+                    || type_args.iter().any(|t| self.type_uses_private(t))
+            }
             Type::Array { elem, .. } => self.type_uses_private(elem),
             Type::Optional(inner) => self.type_uses_private(inner),
+            Type::Result { ok, err } => {
+                self.type_uses_private(ok) || self.type_uses_private(err)
+            }
+            Type::FuncPtr { params, ret, .. } => {
+                params.iter().any(|p| self.type_uses_private(p))
+                    || self.type_uses_private(ret)
+            }
             _ => false,
         }
     }
@@ -1313,55 +1569,8 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                         _ => {
-                            if self.structs.contains_key(&sym) {
-                                let const_params = self
-                                    .structs
-                                    .get(&sym)
-                                    .map(|d| d.const_params.clone())
-                                    .unwrap_or_default();
-                                if const_params.is_empty() {
-                                    if !args.is_empty() {
-                                        self.error(
-                                            "E0452",
-                                            format!(
-                                                "struct '{}' takes no generic arguments",
-                                                self.interner.resolve(sym)
-                                            ),
-                                            *span,
-                                        );
-                                    }
-                                    Type::Struct(sym)
-                                } else if args.len() == const_params.len()
-                                    && args.iter().all(|a| {
-                                        matches!(a, TypeExpr::Named { path, .. } if path.len() == 1
-                                            && self.current_const_params.contains(&path[0]))
-                                    })
-                                {
-                                    let pnames: Vec<Sym> = args
-                                        .iter()
-                                        .map(|a| match a {
-                                            TypeExpr::Named { path, .. } => path[0],
-                                            _ => unreachable!(),
-                                        })
-                                        .collect();
-                                    let tfields = self
-                                        .structs
-                                        .get(&sym)
-                                        .map(|d| d.fields.clone())
-                                        .unwrap_or_default();
-                                    Type::StructParam {
-                                        base: sym,
-                                        params: pnames,
-                                        const_params: const_params.clone(),
-                                        fields: tfields,
-                                    }
-                                } else if let Some(vals) =
-                                    self.collect_const_args(&sym, &const_params, args, *span)
-                                {
-                                    self.instantiate_struct_mono(sym, vals)
-                                } else {
-                                    Type::Error
-                                }
+                            if let Some(sdef) = self.structs.get(&sym).cloned() {
+                                self.resolve_struct_instance(sym, &sdef, args, *span)
                             } else if self.enums.contains_key(&sym) {
                                 Type::Enum(sym)
                             } else {
@@ -1615,63 +1824,160 @@ impl<'a> TypeChecker<'a> {
         self.current_is_realtime = false;
     }
 
-    fn collect_const_args(
+    fn resolve_struct_instance(
         &mut self,
-        base: &Sym,
-        const_params: &[Sym],
+        base: Sym,
+        sdef: &StructDef,
         args: &[TypeExpr],
         span: Span,
-    ) -> Option<Vec<u32>> {
-        let base_name = self.interner.resolve(*base).to_string();
-        if args.len() != const_params.len() {
+    ) -> Type {
+        let base_name = self.interner.resolve(base).to_string();
+        if sdef.generic_order.is_empty() {
+            if !args.is_empty() {
+                self.error(
+                    "E0452",
+                    format!("struct '{base_name}' takes no generic arguments"),
+                    span,
+                );
+            }
+            return Type::Struct(base);
+        }
+        if args.len() != sdef.generic_order.len() {
             self.error(
                 "E0452",
                 format!(
-                    "struct '{}' expects {} const generic arguments, found {}",
-                    base_name,
-                    const_params.len(),
+                    "struct '{base_name}' expects {} generic arguments, found {}",
+                    sdef.generic_order.len(),
                     args.len()
                 ),
                 span,
             );
-            return None;
+            return Type::Error;
         }
-        let mut vals = Vec::new();
-        for a in args {
-            match a {
-                TypeExpr::ConstArg { value, .. } if *value >= 1 && *value <= u32::MAX as u128 => {
-                    vals.push(*value as u32);
+        let mut type_args: Vec<Type> = Vec::new();
+        let mut const_args: Vec<u32> = Vec::new();
+        let mut const_repr: Vec<Type> = Vec::new();
+        let mut has_symbolic = false;
+        let mut type_idx = 0usize;
+        for ((gp, is_const), arg_expr) in
+            sdef.generic_order.iter().zip(args.iter())
+        {
+            if *is_const {
+                match arg_expr {
+                    TypeExpr::ConstArg { value, .. }
+                        if *value >= 1 && *value <= u32::MAX as u128 =>
+                    {
+                        let v = *value as u32;
+                        const_args.push(v);
+                        const_repr.push(Type::ConstValue(v));
+                    }
+                    TypeExpr::Named { path, .. }
+                        if path.len() == 1
+                            && self.current_const_params.contains(&path[0]) =>
+                    {
+                        has_symbolic = true;
+                        const_args.push(0);
+                        const_repr.push(Type::GenericParam {
+                            name: path[0],
+                            constraint: None,
+                        });
+                    }
+                    _ => {
+                        self.error(
+                            "E0452",
+                            format!(
+                                "const generic arguments of '{base_name}' must be positive integer literals"
+                            ),
+                            arg_expr.span(),
+                        );
+                        return Type::Error;
+                    }
                 }
-                _ => {
+            } else {
+                let t = self.resolve_type(arg_expr);
+                if t == Type::Error {
+                    return Type::Error;
+                }
+                if matches!(t, Type::ConstValue(_)) {
                     self.error(
                         "E0452",
-                        format!(
-                            "const generic arguments of '{}' must be positive integer literals",
-                            base_name
-                        ),
-                        a.span(),
+                        "type generic argument must be a type, not an integer literal",
+                        arg_expr.span(),
                     );
-                    return None;
+                    return Type::Error;
                 }
+                if t.contains_generic() {
+                    has_symbolic = true;
+                } else if let Some(c) =
+                    sdef.type_param_constraints.get(type_idx).copied().flatten()
+                {
+                    if !self.satisfies_constraint(&t, Some(c)) {
+                        self.error(
+                            "E0419",
+                            format!("type '{t}' does not satisfy generic constraint"),
+                            arg_expr.span(),
+                        );
+                        return Type::Error;
+                    }
+                }
+                type_args.push(t);
+                type_idx += 1;
             }
+            let _ = gp;
         }
-        Some(vals)
+        if has_symbolic {
+            let type_map: HashMap<Sym, Type> = sdef
+                .type_params
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
+            let fields: Vec<(Sym, Type)> = sdef
+                .fields
+                .iter()
+                .map(|(n, t)| (*n, t.substitute(&type_map)))
+                .collect();
+            return Type::StructParam {
+                base,
+                type_args,
+                params: const_repr,
+                const_params: sdef.const_params.clone(),
+                fields,
+            };
+        }
+        self.instantiate_struct_mono(base, type_args, const_args)
     }
 
-    fn instantiate_struct_mono(&mut self, base: Sym, vals: Vec<u32>) -> Type {
-        let key = (base, vals.clone());
+    fn instantiate_struct_mono(
+        &mut self,
+        base: Sym,
+        type_args: Vec<Type>,
+        vals: Vec<u32>,
+    ) -> Type {
+        let key = StructMonoKey {
+            base,
+            type_args: type_args.clone(),
+            const_args: vals.clone(),
+        };
         if let Some(&idx) = self.struct_mono_map.get(&key) {
             let def = &self.struct_mono_defs[idx];
             return Type::StructMono {
                 base: def.base,
+                type_args: def.type_args.clone(),
                 args: def.args.clone(),
                 fields: def.fields.clone(),
             };
         }
-        let (template_fields, const_params) = match self.structs.get(&base) {
-            Some(d) => (d.fields.clone(), d.const_params.clone()),
-            None => (Vec::new(), Vec::new()),
+        let sdef = self.structs.get(&base).cloned();
+        let (template_fields, type_params, const_params) = match sdef {
+            Some(d) => (d.fields.clone(), d.type_params.clone(), d.const_params.clone()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
+        let tmap: HashMap<Sym, Type> = type_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
         let cmap: HashMap<Sym, u32> = const_params
             .iter()
             .cloned()
@@ -1679,22 +1985,31 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let fields: Vec<(Sym, Type)> = template_fields
             .iter()
-            .map(|(n, t)| (*n, t.substitute_consts(&cmap)))
+            .map(|(n, t)| {
+                (*n, t.substitute(&tmap).substitute_consts(&cmap))
+            })
             .collect();
-        let pascal_name = format!(
-            "T{}__c{}",
+        let pascal_name = mono_struct_pascal_name(
             self.interner.resolve(base),
-            vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_")
+            &type_args,
+            &vals,
+            self.interner,
         );
         let idx = self.struct_mono_defs.len();
         self.struct_mono_defs.push(StructMonoDef {
             pascal_name,
             base,
+            type_args: type_args.clone(),
             args: vals.clone(),
             fields: fields.clone(),
         });
         self.struct_mono_map.insert(key, idx);
-        Type::StructMono { base, args: vals, fields }
+        Type::StructMono {
+            base,
+            type_args,
+            args: vals,
+            fields,
+        }
     }
 
     fn eval_const_len(&self, expr: &Expr) -> Option<u32> {
@@ -1715,16 +2030,137 @@ impl<'a> TypeChecker<'a> {
             "SignedInt" => ty.is_signed_int(),
             "UnsignedInt" => ty.is_unsigned_int(),
             "Float" => ty.is_float(),
-            _ => {
-                if let Type::Struct(ssym) = ty {
-                    self.structs
-                        .get(ssym)
-                        .map(|s| s.ifaces.contains(&csym))
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
+            "Send" => self.type_is_send(ty),
+            "Sync" => self.type_is_sync(ty),
+            _ => match ty {
+                Type::Struct(ssym) | Type::StructMono { base: ssym, .. } => self
+                    .structs
+                    .get(ssym)
+                    .map(|s| s.ifaces.contains(&csym))
+                    .unwrap_or(false),
+                _ => false,
+            },
+        }
+    }
+
+    /// Static `Send` capability: values of this type may be transferred across
+    /// threads. Primitives/function pointers are Send; `String` is Send-only;
+    /// structs/enums opt in explicitly via `@send` (generic arguments must
+    /// themselves be Send). Raw/shared views, `Arena`, dyn interfaces and the
+    /// dynamic-array runtime are not Send.
+    fn type_is_send(&self, ty: &Type) -> bool {
+        self.type_has_thread_trait(ty, true)
+    }
+
+    /// Static `Sync` capability: values of this type may be shared across
+    /// threads (with internal synchronization for mutable state). Primitives
+    /// and pure function pointers are Sync; `String`, arrays/views, `Arena`,
+    /// dyn interfaces and `[T]` are not. Structs opt in via `@sync`.
+    fn type_is_sync(&self, ty: &Type) -> bool {
+        self.type_has_thread_trait(ty, false)
+    }
+
+    /// True for structs explicitly marked `@sync` (with generic arguments that
+    /// are themselves Sync). Those types promise internal synchronization, so
+    /// `@shared` globals of that type may be used directly from `@realtime`.
+    fn type_is_sync_struct(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(sym) => self
+                .structs
+                .get(sym)
+                .map(|d| d.is_sync)
+                .unwrap_or(false),
+            Type::StructMono { base, type_args, .. }
+            | Type::StructParam { base, type_args, .. } => self
+                .structs
+                .get(base)
+                .map(|d| d.is_sync && type_args.iter().all(|t| self.type_is_sync(t)))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn global_shared_sync_struct(&self, root: Sym) -> bool {
+        self.global_shared.contains(&root)
+            && self
+                .global_types
+                .get(&root)
+                .map(|t| self.type_is_sync_struct(t))
+                .unwrap_or(false)
+    }
+
+    fn type_has_thread_trait(&self, ty: &Type, send: bool) -> bool {
+        match ty {
+            Type::Error
+            | Type::Unit
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::IntLiteral
+            | Type::FloatLiteral
+            | Type::FuncPtr { .. } => true,
+            // FPC AnsiString refcounts are atomic; ownership transfer is Send,
+            // but shared mutation/viewing across threads is not Sync.
+            Type::String => send,
+            Type::Array { elem, .. } | Type::ParamArray { elem, .. } => {
+                self.type_has_thread_trait(elem, send)
             }
+            Type::Optional(inner) => self.type_has_thread_trait(inner, send),
+            Type::Result { ok, err } => {
+                self.type_has_thread_trait(ok, send)
+                    && self.type_has_thread_trait(err, send)
+            }
+            Type::Struct(sym) => self
+                .structs
+                .get(sym)
+                .map(|d| if send { d.is_send } else { d.is_sync })
+                .unwrap_or(false),
+            Type::StructMono { base, type_args, .. }
+            | Type::StructParam { base, type_args, .. } => {
+                let marked = self
+                    .structs
+                    .get(base)
+                    .map(|d| if send { d.is_send } else { d.is_sync })
+                    .unwrap_or(false);
+                marked && type_args.iter().all(|t| self.type_has_thread_trait(t, send))
+            }
+            Type::Enum(sym) => self
+                .enums
+                .get(sym)
+                .map(|d| {
+                    d.cases.iter().all(|(_, payload)| {
+                        payload
+                            .iter()
+                            .all(|t| self.type_has_thread_trait(t, send))
+                    })
+                })
+                .unwrap_or(false),
+            Type::GenericParam { constraint, .. } => match constraint {
+                Some(c) => match self.interner.resolve(*c) {
+                    "Send" => send,
+                    "Sync" => !send,
+                    "Numeric" | "Integer" | "SignedInt" | "UnsignedInt" | "Float" => true,
+                    _ => false,
+                },
+                None => false,
+            },
+            // Non-owning views, raw pointers, single-thread arena, dynamic
+            // interfaces and dynamic arrays are intentionally conservative.
+            Type::Span(_)
+            | Type::Ptr(_)
+            | Type::MutPtr(_)
+            | Type::Arena
+            | Type::DynInterface(_)
+            | Type::DynArray(_)
+            | Type::ConstValue(_) => false,
         }
     }
 
@@ -1860,6 +2296,7 @@ impl<'a> TypeChecker<'a> {
             sig.params.clone(),
             sig.ret.clone(),
             HashMap::new(),
+            HashMap::new(),
         );
     }
 
@@ -1872,6 +2309,7 @@ impl<'a> TypeChecker<'a> {
         params: Vec<(Sym, Passing, Type)>,
         ret: Type,
         const_subst: HashMap<Sym, u32>,
+        type_subst: HashMap<Sym, Type>,
     ) {
         let is_realtime = self
             .structs
@@ -1886,6 +2324,7 @@ impl<'a> TypeChecker<'a> {
         let saved_rt = self.current_is_realtime;
         let saved_cparams = self.current_const_params.clone();
         let saved_csubst = self.current_const_subst.clone();
+        let saved_tsubst = self.current_type_subst.clone();
 
         self.current_const_params = self
             .structs
@@ -1893,6 +2332,7 @@ impl<'a> TypeChecker<'a> {
             .map(|d| d.const_params.clone())
             .unwrap_or_default();
         self.current_const_subst = const_subst;
+        self.current_type_subst = type_subst;
         self.current_fn = Some(key);
         self.current_ret = ret.clone();
         self.current_struct = Some(struct_sym);
@@ -1946,60 +2386,276 @@ impl<'a> TypeChecker<'a> {
         self.current_is_realtime = saved_rt;
         self.current_const_params = saved_cparams;
         self.current_const_subst = saved_csubst;
+        self.current_type_subst = saved_tsubst;
     }
 
-    /// Monomorphize a const-generic struct method for one const-argument
-    /// tuple: substitute the template signature, register the instance, and
-    /// check its body once (cached). Returns the substituted (params, ret).
+    fn resolve_method_generic_args(
+        &mut self,
+        msig: &MethodSig,
+        explicit_exprs: &[TypeExpr],
+        args: &[Arg],
+        scopes: &[HashMap<Sym, VarInfo>],
+        span: Span,
+        recv_tmap: &HashMap<Sym, Type>,
+        recv_cmap: &HashMap<Sym, u32>,
+    ) -> Option<Vec<Type>> {
+        let explicit: Vec<Type> = explicit_exprs
+            .iter()
+            .map(|e| self.resolve_type(e))
+            .collect();
+        if msig.gen_order.is_empty() {
+            if !explicit.is_empty() {
+                self.error(
+                    "E0452",
+                    "method takes no generic arguments",
+                    span,
+                );
+                return None;
+            }
+            return Some(Vec::new());
+        }
+        let const_names: HashSet<Sym> =
+            msig.const_generics.iter().map(|(n, _)| *n).collect();
+        let check_constraints = |this: &mut Self,
+                                 resolved: &[Type]|
+         -> bool {
+            let mut ok = true;
+            for (gname, val) in msig.gen_order.iter().zip(resolved.iter()) {
+                if const_names.contains(gname) {
+                    continue;
+                }
+                if let Some((_, con)) = msig.generics.iter().find(|(n, _)| n == gname) {
+                    if !val.contains_generic()
+                        && *val != Type::Error
+                        && !this.satisfies_constraint(val, *con)
+                    {
+                        this.error(
+                            "E0419",
+                            format!("type '{val}' does not satisfy generic constraint"),
+                            span,
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            ok
+        };
+        if !explicit.is_empty() {
+            if explicit.len() != msig.gen_order.len() {
+                self.error(
+                    "E0452",
+                    format!(
+                        "method expects {} generic arguments, found {}",
+                        msig.gen_order.len(),
+                        explicit.len()
+                    ),
+                    span,
+                );
+                return None;
+            }
+            let mut resolved = Vec::new();
+            let mut bad = false;
+            for (gname, gt) in msig.gen_order.iter().zip(explicit.iter()) {
+                if const_names.contains(gname) {
+                    match gt {
+                        Type::ConstValue(v) if *v >= 1 => {
+                            resolved.push(Type::ConstValue(*v));
+                        }
+                        _ => {
+                            self.error(
+                                "E0452",
+                                "const generic argument must be a positive integer literal",
+                                span,
+                            );
+                            bad = true;
+                        }
+                    }
+                } else if matches!(gt, Type::ConstValue(_)) {
+                    self.error(
+                        "E0452",
+                        "type generic argument must be a type, not an integer literal",
+                        span,
+                    );
+                    bad = true;
+                } else {
+                    resolved.push(gt.clone());
+                }
+            }
+            if bad || !check_constraints(self, &resolved) {
+                return None;
+            }
+            return Some(resolved);
+        }
+        if !msig.const_generics.is_empty() {
+            self.error(
+                "E0452",
+                format!(
+                    "call to method '{}' requires explicit const generic arguments",
+                    self.interner.resolve(msig.name)
+                ),
+                span,
+            );
+            return None;
+        }
+        if msig.generics.is_empty() {
+            return Some(Vec::new());
+        }
+        let arg_tys: Vec<Type> = args
+            .iter()
+            .map(|a| match &a.value {
+                Expr::Unary {
+                    op: UnOp::Addr,
+                    operand,
+                    ..
+                } => self.infer_expr(operand, scopes),
+                e => self.infer_expr(e, scopes),
+            })
+            .collect();
+        let mut subst: HashMap<Sym, Type> = HashMap::new();
+        let mut ok = arg_tys.len() == msig.params.len();
+        if ok {
+            for (at, (_, _, pt)) in arg_tys.iter().zip(msig.params.iter()) {
+                let pt2 = pt.substitute(recv_tmap).substitute_consts(recv_cmap);
+                if !Self::unify_param(&pt2, at, &mut subst) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || !msig.generics.iter().all(|(n, _)| subst.contains_key(n)) {
+            self.error(
+                "E0403",
+                format!(
+                    "could not infer generic arguments for method '{}'",
+                    self.interner.resolve(msig.name)
+                ),
+                span,
+            );
+            return None;
+        }
+        let resolved: Vec<Type> = msig
+            .gen_order
+            .iter()
+            .map(|n| subst[n].clone())
+            .collect();
+        if !check_constraints(self, &resolved) {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// Monomorphize a generic struct method: substitute struct and method
+    /// generic arguments, register the instance, and check its body once.
+    /// Returns (pascal method name, substituted params, substituted ret).
     fn instantiate_mono_method(
         &mut self,
         base: Sym,
         method: Sym,
-        cargs: Vec<u32>,
-    ) -> (Vec<(Sym, Passing, Type)>, Type) {
-        let mapkey = (base, method, cargs.clone());
+        receiver_type_args: Vec<Type>,
+        receiver_const_args: Vec<u32>,
+        method_args: Vec<Type>,
+    ) -> (String, Vec<(Sym, Passing, Type)>, Type) {
+        let mapkey = MonoMethodKey {
+            base,
+            method,
+            type_args: receiver_type_args.clone(),
+            const_args: receiver_const_args.clone(),
+            method_args: method_args.clone(),
+        };
         if let Some(&idx) = self.mono_method_map.get(&mapkey) {
             let inst = &self.mono_method_instances[idx];
-            return (inst.params.clone(), inst.ret.clone());
+            return (
+                inst.pascal_method.clone(),
+                inst.params.clone(),
+                inst.ret.clone(),
+            );
         }
-        let tmpl = match self
-            .structs
-            .get(&base)
+        let sdef = self.structs.get(&base).cloned();
+        let tmpl = match sdef
+            .as_ref()
             .and_then(|s| s.methods.get(&method))
             .cloned()
         {
             Some(t) => t,
-            None => return (Vec::new(), Type::Error),
+            None => return (String::new(), Vec::new(), Type::Error),
         };
-        let const_params = self
-            .structs
-            .get(&base)
-            .map(|d| d.const_params.clone())
-            .unwrap_or_default();
-        let cmap: HashMap<Sym, u32> = const_params
+        let (type_params, const_params) = match sdef {
+            Some(d) => (d.type_params.clone(), d.const_params.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let mut tmap: HashMap<Sym, Type> = type_params
             .iter()
             .cloned()
-            .zip(cargs.iter().cloned())
+            .zip(receiver_type_args.iter().cloned())
             .collect();
+        let mut cmap: HashMap<Sym, u32> = const_params
+            .iter()
+            .cloned()
+            .zip(receiver_const_args.iter().cloned())
+            .collect();
+        let method_const_names: HashSet<Sym> =
+            tmpl.const_generics.iter().map(|(n, _)| *n).collect();
+        for (gname, garg) in tmpl.gen_order.iter().zip(method_args.iter()) {
+            if method_const_names.contains(gname) {
+                if let Type::ConstValue(v) = garg {
+                    cmap.insert(*gname, *v);
+                }
+            } else {
+                tmap.insert(*gname, garg.clone());
+            }
+        }
         let iparams: Vec<(Sym, Passing, Type)> = tmpl
             .params
             .iter()
-            .map(|(n, p, t)| (*n, *p, t.substitute_consts(&cmap)))
+            .map(|(n, p, t)| {
+                (
+                    *n,
+                    *p,
+                    t.substitute(&tmap).substitute_consts(&cmap),
+                )
+            })
             .collect();
-        let iret = tmpl.ret.substitute_consts(&cmap);
-        // Guarantee the mono record definition exists for this tuple.
-        self.instantiate_struct_mono(base, cargs.clone());
-        let pascal_type = format!(
-            "T{}__c{}",
-            self.interner.resolve(base),
-            cargs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("_")
-        );
-        let key = FnKey::MonoMethod { base, method, args: cargs.clone() };
+        let iret = tmpl.ret.substitute(&tmap).substitute_consts(&cmap);
+        let struct_has_generics = !type_params.is_empty() || !const_params.is_empty();
+        if struct_has_generics {
+            self.instantiate_struct_mono(
+                base,
+                receiver_type_args.clone(),
+                receiver_const_args.clone(),
+            );
+        }
+        let pascal_type = if struct_has_generics {
+            mono_struct_pascal_name(
+                self.interner.resolve(base),
+                &receiver_type_args,
+                &receiver_const_args,
+                self.interner,
+            )
+        } else {
+            format!("T{}", self.interner.resolve(base))
+        };
+        let base_mname = mangle_pascal_ident(self.interner.resolve(method));
+        let pascal_method = if method_args.is_empty() {
+            base_mname
+        } else {
+            format!(
+                "{base_mname}__g{}",
+                method_args
+                    .iter()
+                    .map(|t| t.mangle_code(self.interner))
+                    .collect::<Vec<_>>()
+                    .join("_")
+            )
+        };
+        let key = FnKey::MonoMethod(mapkey.clone());
         let idx = self.mono_method_instances.len();
         self.mono_method_instances.push(MonoMethodInstance {
             base,
             method,
-            const_args: cargs.clone(),
+            type_args: receiver_type_args.clone(),
+            const_args: receiver_const_args.clone(),
+            method_args: method_args.clone(),
+            pascal_method: pascal_method.clone(),
             pascal_type,
             params: iparams.clone(),
             ret: iret.clone(),
@@ -2017,10 +2673,19 @@ impl<'a> TypeChecker<'a> {
         if let Some(m) = self.method_decls.get(&(base, method)).cloned() {
             if let Some(body) = &m.func.body {
                 let body = body.clone();
-                self.check_method_impl(base, &m, &body, key, iparams.clone(), iret.clone(), cmap);
+                self.check_method_impl(
+                    base,
+                    &m,
+                    &body,
+                    key,
+                    iparams.clone(),
+                    iret.clone(),
+                    cmap,
+                    tmap,
+                );
             }
         }
-        (iparams, iret)
+        (pascal_method, iparams, iret)
     }
 
     fn check_block(&mut self, blk: &Block, scopes: &mut Vec<HashMap<Sym, VarInfo>>) -> bool {
@@ -2070,7 +2735,10 @@ impl<'a> TypeChecker<'a> {
         def.fields
             .iter()
             .find(|(fn_, _)| *fn_ == name)
-            .map(|(_, t)| t.substitute_consts(&self.current_const_subst))
+            .map(|(_, t)| {
+                t.substitute(&self.current_type_subst)
+                    .substitute_consts(&self.current_const_subst)
+            })
     }
 
     // --- Borrow / span-invalidation analysis (Stage 1, E0445) ---
@@ -2320,6 +2988,9 @@ impl<'a> TypeChecker<'a> {
         }
         if self.current_is_realtime {
             if self.global_shared.contains(&root) {
+                if self.global_shared_sync_struct(root) {
+                    return;
+                }
                 self.error(
                     "E0453",
                     format!(
@@ -2682,6 +3353,27 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+    }
+
+    fn imported_struct_method_effect(
+        &self,
+        st_sym: Sym,
+        name: Sym,
+        mono_key: Option<&MonoMethodKey>,
+    ) -> EffectSet {
+        let mut eff = EffectSet::NONE;
+        for imp in self.ctx.imports.values() {
+            if imp.pub_structs.contains_key(&st_sym) {
+                if let Some(k) = mono_key {
+                    if let Some(e) = imp.pub_mono_method_effects.get(k) {
+                        eff = eff.union(*e);
+                    }
+                } else if let Some(e) = imp.pub_method_effects.get(&(st_sym, name)) {
+                    eff = eff.union(*e);
+                }
+            }
+        }
+        eff
     }
 
     // --- Evaluation-order analysis (Stage 5c, E0449) ---
@@ -3050,8 +3742,7 @@ impl<'a> TypeChecker<'a> {
                     self.local_types
                         .insert((fn_key.clone(), *name), resolved_ty.clone());
                 }
-                self.local_decl_types
-                    .insert((span.lo, span.hi), resolved_ty.clone());
+                self.record_local_decl(*span, resolved_ty.clone());
                 if let Some(init_e) = init {
                     self.check_eval_order(&[init_e], *span, scopes);
                 }
@@ -3095,8 +3786,7 @@ impl<'a> TypeChecker<'a> {
                     self.local_types
                         .insert((fn_key.clone(), *name), resolved_ty.clone());
                 }
-                self.local_decl_types
-                    .insert((span.lo, span.hi), resolved_ty.clone());
+                self.record_local_decl(*span, resolved_ty.clone());
                 let is_dyn_arr = matches!(resolved_ty, Type::DynArray(_));
                 if let Some(init_e) = init {
                     self.check_eval_order(&[init_e], *span, scopes);
@@ -3237,8 +3927,7 @@ impl<'a> TypeChecker<'a> {
                     self.local_types
                         .insert((fn_key.clone(), *var), elem_ty.clone());
                 }
-                self.local_decl_types
-                    .insert((span.lo, span.hi), elem_ty.clone());
+                self.record_local_decl(*span, elem_ty.clone());
                 let saved = scopes.clone();
                 scopes.push(HashMap::new());
                 scopes.last_mut().unwrap().insert(
@@ -3768,7 +4457,27 @@ impl<'a> TypeChecker<'a> {
 
     fn record_expr_ty(&mut self, span: Span, ty: Type) -> Type {
         self.expr_types.insert((span.lo, span.hi), ty.clone());
+        if let Some(fk) = self.current_fn.clone() {
+            self.fn_expr_types
+                .insert((fk, span.lo, span.hi), ty.clone());
+        }
         ty
+    }
+
+    fn set_call_target(&mut self, key: (u32, u32), target: CallTarget) {
+        if let Some(fk) = self.current_fn.clone() {
+            self.fn_call_targets
+                .insert((fk, key.0, key.1), target.clone());
+        }
+        self.call_targets.insert(key, target);
+    }
+
+    fn record_local_decl(&mut self, span: Span, ty: Type) {
+        if let Some(fk) = self.current_fn.clone() {
+            self.fn_local_decl_types
+                .insert((fk, span.lo, span.hi), ty.clone());
+        }
+        self.local_decl_types.insert((span.lo, span.hi), ty);
     }
 
     fn check_expr(
@@ -3791,7 +4500,7 @@ impl<'a> TypeChecker<'a> {
                                 return Type::Error;
                             }
                             self.check_expr(&args[0].value, ok_ty, scopes);
-                            self.call_targets.insert(
+                            self.set_call_target(
                                 (span.lo, span.hi),
                                 CallTarget::ResultOk {
                                     ok: (**ok_ty).clone(),
@@ -3806,7 +4515,7 @@ impl<'a> TypeChecker<'a> {
                                 return Type::Error;
                             }
                             self.check_expr(&args[0].value, err_ty, scopes);
-                            self.call_targets.insert(
+                            self.set_call_target(
                                 (span.lo, span.hi),
                                 CallTarget::ResultErr {
                                     ok: (**ok_ty).clone(),
@@ -3825,7 +4534,7 @@ impl<'a> TypeChecker<'a> {
             if let Expr::Call { callee, args, span, .. } = expr {
                 if let Expr::Ident { name, .. } = callee.as_ref() {
                     if self.interner.resolve(*name) == "null_ptr" && args.is_empty() {
-                        self.call_targets.insert((span.lo, span.hi), CallTarget::NullPtr);
+                        self.set_call_target((span.lo, span.hi), CallTarget::NullPtr);
                         return self.record_expr_ty(*span, expected.clone());
                     }
                 }
@@ -3875,7 +4584,7 @@ impl<'a> TypeChecker<'a> {
                             return Type::Error;
                         }
                         self.check_expr(&args[0].value, inner, scopes);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::BuiltinSome {
                                 inner: (**inner).clone(),
@@ -3899,6 +4608,10 @@ impl<'a> TypeChecker<'a> {
             {
                 let sp = expr.span();
                 self.implicit_wraps.insert((sp.lo, sp.hi), (**inner).clone());
+                if let Some(fk) = self.current_fn.clone() {
+                    self.fn_implicit_wraps
+                        .insert((fk, sp.lo, sp.hi), (**inner).clone());
+                }
                 return self.record_expr_ty(sp, expected.clone());
             }
             self.error(
@@ -4135,6 +4848,7 @@ impl<'a> TypeChecker<'a> {
                     if self.current_is_realtime
                         && !self.suppress_shared_read
                         && self.global_shared.contains(name)
+                        && !self.global_shared_sync_struct(*name)
                     {
                         self.error(
                             "E0453",
@@ -4530,7 +5244,12 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                             let op_ty = self.infer_expr(operand, scopes);
-                            if let Type::Struct(ssym) = op_ty {
+                            let ssym_opt = match &op_ty {
+                                Type::Struct(s) => Some(*s),
+                                Type::StructMono { base, .. } => Some(*base),
+                                _ => None,
+                            };
+                            if let Some(ssym) = ssym_opt {
                                 let conforms = self
                                     .structs
                                     .get(&ssym)
@@ -4547,7 +5266,40 @@ impl<'a> TypeChecker<'a> {
                                         *span,
                                     );
                                 } else {
-                                    self.dyn_casts.insert((span.lo, span.hi), (ssym, isym));
+                                    if let Type::StructMono {
+                                        type_args: ta,
+                                        args: ca,
+                                        ..
+                                    } = &op_ty
+                                    {
+                                        if let Some(idef) = self.interfaces.get(&isym).cloned() {
+                                            for im in &idef.methods {
+                                                let has = self
+                                                    .structs
+                                                    .get(&ssym)
+                                                    .and_then(|s| s.methods.get(&im.name))
+                                                    .map(|m| m.gen_order.is_empty())
+                                                    .unwrap_or(false);
+                                                if has {
+                                                    self.instantiate_mono_method(
+                                                        ssym,
+                                                        im.name,
+                                                        ta.clone(),
+                                                        ca.clone(),
+                                                        Vec::new(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.dyn_casts
+                                        .insert((span.lo, span.hi), (op_ty.clone(), isym));
+                                    if let Some(fk) = self.current_fn.clone() {
+                                        self.fn_dyn_casts.insert(
+                                            (fk, span.lo, span.hi),
+                                            (op_ty.clone(), isym),
+                                        );
+                                    }
                                 }
                             } else if op_ty != Type::Error {
                                 self.error("E0417", "only structs can be cast to dyn interface", *span);
@@ -4712,29 +5464,16 @@ impl<'a> TypeChecker<'a> {
         // 1. Struct literal constructor
         if let Expr::Ident { name, .. } = callee {
             if let Some(sdef) = self.structs.get(name).cloned() {
-                let mono_ty: Option<Type> = if !sdef.const_params.is_empty() {
-                    self.collect_const_args(name, &sdef.const_params.clone(), generics, span)
-                        .map(|vals| self.instantiate_struct_mono(*name, vals))
-                } else if !generics.is_empty() {
-                    self.error(
-                        "E0452",
-                        format!(
-                            "struct '{}' takes no generic arguments",
-                            self.interner.resolve(*name)
-                        ),
-                        span,
-                    );
-                    None
-                } else {
-                    None
-                };
-                let check_fields: Vec<(Sym, Type)> = match &mono_ty {
-                    Some(Type::StructMono { fields, .. }) => fields.clone(),
+                let result_ty = self.resolve_struct_instance(*name, &sdef, generics, span);
+                if result_ty == Type::Error {
+                    return self.record_expr_ty(span, Type::Error);
+                }
+                let check_fields: Vec<(Sym, Type)> = match &result_ty {
+                    Type::StructMono { fields, .. } | Type::StructParam { fields, .. } => {
+                        fields.clone()
+                    }
                     _ => sdef.fields.clone(),
                 };
-                let result_ty = mono_ty
-                    .clone()
-                    .unwrap_or_else(|| Type::Struct(*name));
                 if args.len() != check_fields.len() {
                     self.error(
                         "E0403",
@@ -4781,16 +5520,9 @@ impl<'a> TypeChecker<'a> {
                 let unit_str = self.interner.resolve(*uname);
                 if let Some(imp) = self.ctx.imports.get(unit_str).cloned() {
                     if let Some(ifunc) = imp.pub_funcs.get(name).cloned() {
-                        self.add_effect(ifunc.effects);
-                        self.check_call_args(&ifunc.params, args, span, scopes);
-                        self.call_targets.insert(
-                            (span.lo, span.hi),
-                            CallTarget::Free {
-                                mangled_name: ifunc.mangled_name,
-                                is_realtime: ifunc.is_realtime,
-                            },
+                        return self.check_imported_call(
+                            &unit_str, &ifunc, generics, args, span, scopes,
                         );
-                        return self.record_expr_ty(span, ifunc.ret);
                     }
                     if imp.priv_names.contains(name) {
                         self.error(
@@ -4840,7 +5572,7 @@ impl<'a> TypeChecker<'a> {
                         return Type::Error;
                     }
                     self.uses_pointermath = true;
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::StringBytes);
+                    self.set_call_target((span.lo, span.hi), CallTarget::StringBytes);
                     return self.record_expr_ty(span, Type::Span(Box::new(Type::U8)));
                 }
                 Type::String if mname == "c_str" => {
@@ -4849,12 +5581,12 @@ impl<'a> TypeChecker<'a> {
                         return Type::Error;
                     }
                     self.uses_pointermath = true;
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::StringCStr);
+                    self.set_call_target((span.lo, span.hi), CallTarget::StringCStr);
                     return self.record_expr_ty(span, Type::Ptr(Box::new(Type::U8)));
                 }
                 Type::Array { elem, len } if mname == "span" => {
                     self.uses_pointermath = true;
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::SpanFromArray {
                             elem: (*elem).clone(),
@@ -4865,7 +5597,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Type::Span(elem) if mname == "ptr" => {
                     self.uses_pointermath = true;
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::SpanPtr {
                             elem: (*elem).clone(),
@@ -4890,7 +5622,7 @@ impl<'a> TypeChecker<'a> {
                         let elem = self.resolve_type(&generics[0]);
                         self.check_expr(&args[0].value, &Type::I32, scopes);
                         self.uses_pointermath = true;
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::ArenaAlloc { elem: elem.clone() },
                         );
@@ -4902,18 +5634,18 @@ impl<'a> TypeChecker<'a> {
                         }
                         let backing = self.root_and_decl(base, scopes);
                         self.check_borrow_mutation(backing, span, scopes);
-                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaReset);
+                        self.set_call_target((span.lo, span.hi), CallTarget::ArenaReset);
                         return self.record_expr_ty(span, Type::Unit);
                     }
                     "claim" => {
                         if !self.is_mutable_lvalue(base, scopes) {
                             self.error("E0427", "cannot call mutating arena.claim on immutable Arena", span);
                         }
-                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaClaim);
+                        self.set_call_target((span.lo, span.hi), CallTarget::ArenaClaim);
                         return self.record_expr_ty(span, Type::Unit);
                     }
                     "remaining" => {
-                        self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaRemaining);
+                        self.set_call_target((span.lo, span.hi), CallTarget::ArenaRemaining);
                         return self.record_expr_ty(span, Type::I32);
                     }
                     _ => {
@@ -4928,7 +5660,7 @@ impl<'a> TypeChecker<'a> {
                             if !self.in_unsafe {
                                 self.error("E0437", "pointer read() requires an unsafe block", span);
                             }
-                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrRead);
+                            self.set_call_target((span.lo, span.hi), CallTarget::PtrRead);
                             return self.record_expr_ty(span, *elem);
                         }
                         "write" => {
@@ -4943,7 +5675,7 @@ impl<'a> TypeChecker<'a> {
                             } else {
                                 self.check_expr(&args[0].value, &elem, scopes);
                             }
-                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrWrite);
+                            self.set_call_target((span.lo, span.hi), CallTarget::PtrWrite);
                             return self.record_expr_ty(span, Type::Unit);
                         }
                         "add" => {
@@ -4955,11 +5687,11 @@ impl<'a> TypeChecker<'a> {
                             } else {
                                 self.check_expr(&args[0].value, &Type::I32, scopes);
                             }
-                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrAdd);
+                            self.set_call_target((span.lo, span.hi), CallTarget::PtrAdd);
                             return self.record_expr_ty(span, base_ty);
                         }
                         "is_null" => {
-                            self.call_targets.insert((span.lo, span.hi), CallTarget::PtrIsNull);
+                            self.set_call_target((span.lo, span.hi), CallTarget::PtrIsNull);
                             return self.record_expr_ty(span, Type::Bool);
                         }
                         _ => {
@@ -4981,7 +5713,7 @@ impl<'a> TypeChecker<'a> {
                         } else {
                             self.check_expr(&args[0].value, &elem, scopes);
                         }
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynArrPush { elem: (*elem).clone() },
                         );
@@ -4999,7 +5731,7 @@ impl<'a> TypeChecker<'a> {
                         } else {
                             self.check_expr(&args[0].value, &Type::I32, scopes);
                         }
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynArrResize { elem: (*elem).clone() },
                         );
@@ -5012,7 +5744,7 @@ impl<'a> TypeChecker<'a> {
                         }
                         let backing = self.root_and_decl(base, scopes);
                         self.check_borrow_mutation(backing, span, scopes);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynArrClear { elem: (*elem).clone() },
                         );
@@ -5020,7 +5752,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     "clone" => {
                         self.add_effect(EffectSet::ALLOC);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynArrClone { elem: (*elem).clone() },
                         );
@@ -5028,7 +5760,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     "span" => {
                         self.uses_pointermath = true;
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynArrSpan { elem: (*elem).clone() },
                         );
@@ -5056,12 +5788,51 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             );
                         }
-                        self.note_call(FnKey::Method(st_sym, *name), span, scopes);
-                        if msig.is_mutating {
-                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &msig.params, span, scopes);
+                        if msig.gen_order.is_empty() {
+                            self.note_call(FnKey::Method(st_sym, *name), span, scopes);
+                            let imp_eff = self.imported_struct_method_effect(st_sym, *name, None);
+                            self.add_effect(imp_eff);
+                            if msig.is_mutating {
+                                self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &msig.params, span, scopes);
+                            }
+                            self.check_call_args(&msig.params, args, span, scopes);
+                            return self.record_expr_ty(span, msig.ret);
                         }
-                        self.check_call_args(&msig.params, args, span, scopes);
-                        return self.record_expr_ty(span, msig.ret);
+                        let empty_t = HashMap::new();
+                        let empty_c = HashMap::new();
+                        let method_args = match self.resolve_method_generic_args(
+                            &msig, generics, args, scopes, span, &empty_t, &empty_c,
+                        ) {
+                            Some(a) => a,
+                            None => return Type::Error,
+                        };
+                        let key = MonoMethodKey {
+                            base: st_sym,
+                            method: *name,
+                            type_args: Vec::new(),
+                            const_args: Vec::new(),
+                            method_args: method_args.clone(),
+                        };
+                        self.note_call(FnKey::MonoMethod(key), span, scopes);
+                        let (pname, iparams, iret) = self.instantiate_mono_method(
+                            st_sym,
+                            *name,
+                            Vec::new(),
+                            Vec::new(),
+                            method_args,
+                        );
+                        self.set_call_target(
+                            (span.lo, span.hi),
+                            CallTarget::Method {
+                                name: pname,
+                                is_realtime: msig.is_realtime,
+                            },
+                        );
+                        if msig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &iparams, span, scopes);
+                        }
+                        self.check_call_args(&iparams, args, span, scopes);
+                        return self.record_expr_ty(span, iret);
                     }
                     // Check extension methods on this struct
                     if let Some(esig) = self.ext_methods.get(&(base_ty.clone(), *name)).cloned() {
@@ -5080,7 +5851,7 @@ impl<'a> TypeChecker<'a> {
                             self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &esig.params, span, scopes);
                         }
                         self.check_call_args(&esig.params, args, span, scopes);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::ExtMethod {
                                 mangled_name: esig.mangled_name,
@@ -5096,7 +5867,12 @@ impl<'a> TypeChecker<'a> {
                     );
                     return Type::Error;
                 }
-                Type::StructMono { base: st_sym, args: cargs, .. } => {
+                Type::StructMono {
+                    base: st_sym,
+                    type_args: recv_targs,
+                    args: cargs,
+                    ..
+                } => {
                     if let Some(msig) = self
                         .structs
                         .get(&st_sym)
@@ -5113,17 +5889,61 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             );
                         }
-                        self.note_call(
-                            FnKey::MonoMethod {
-                                base: st_sym,
-                                method: *name,
-                                args: cargs.clone(),
-                            },
-                            span,
-                            scopes,
+                        let method_args = if msig.gen_order.is_empty() {
+                            Vec::new()
+                        } else {
+                            let sdef = self.structs.get(&st_sym).cloned();
+                            let (tmap, cmap) = match sdef.as_ref() {
+                                Some(d) => {
+                                    let tm: HashMap<Sym, Type> = d
+                                        .type_params
+                                        .iter()
+                                        .cloned()
+                                        .zip(recv_targs.iter().cloned())
+                                        .collect();
+                                    let cm: HashMap<Sym, u32> = d
+                                        .const_params
+                                        .iter()
+                                        .cloned()
+                                        .zip(cargs.iter().cloned())
+                                        .collect();
+                                    (tm, cm)
+                                }
+                                None => (HashMap::new(), HashMap::new()),
+                            };
+                            match self.resolve_method_generic_args(
+                                &msig, generics, args, scopes, span, &tmap, &cmap,
+                            ) {
+                                Some(a) => a,
+                                None => return Type::Error,
+                            }
+                        };
+                        let key = MonoMethodKey {
+                            base: st_sym,
+                            method: *name,
+                            type_args: recv_targs.clone(),
+                            const_args: cargs.clone(),
+                            method_args: method_args.clone(),
+                        };
+                        let imp_eff = self.imported_struct_method_effect(st_sym, *name, Some(&key));
+                        self.add_effect(imp_eff);
+                        self.note_call(FnKey::MonoMethod(key), span, scopes);
+                        let (pname, iparams, iret) = self.instantiate_mono_method(
+                            st_sym,
+                            *name,
+                            recv_targs.clone(),
+                            cargs.clone(),
+                            method_args.clone(),
                         );
-                        let (iparams, iret) =
-                            self.instantiate_mono_method(st_sym, *name, cargs.clone());
+                        if !method_args.is_empty() {
+                            self.set_call_target(
+                                (span.lo, span.hi),
+                                CallTarget::Method {
+                                    name: pname,
+                                    is_realtime: msig.is_realtime,
+                                },
+                            );
+                        }
                         if msig.is_mutating {
                             self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &iparams, span, scopes);
                         }
@@ -5146,7 +5966,7 @@ impl<'a> TypeChecker<'a> {
                             self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &esig.params, span, scopes);
                         }
                         self.check_call_args(&esig.params, args, span, scopes);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::ExtMethod {
                                 mangled_name: esig.mangled_name,
@@ -5162,7 +5982,12 @@ impl<'a> TypeChecker<'a> {
                     );
                     return Type::Error;
                 }
-                Type::StructParam { base: st_sym, .. } => {
+                Type::StructParam {
+                    base: st_sym,
+                    type_args: sp_targs,
+                    params: sp_cparams,
+                    ..
+                } => {
                     // Template context (e.g. generic function body checked
                     // before monomorphization): validate against the
                     // template signature; concrete instantiation happens
@@ -5183,12 +6008,60 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             );
                         }
-                        self.note_call(FnKey::Method(st_sym, *name), span, scopes);
-                        if msig.is_mutating {
-                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &msig.params, span, scopes);
+                        let sdef = self.structs.get(&st_sym).cloned();
+                        let mut tmap: HashMap<Sym, Type> = HashMap::new();
+                        let mut cmap: HashMap<Sym, u32> = HashMap::new();
+                        if let Some(d) = sdef.as_ref() {
+                            for (p, a) in d.type_params.iter().zip(sp_targs.iter()) {
+                                tmap.insert(*p, a.clone());
+                            }
+                            for (p, a) in d.const_params.iter().zip(sp_cparams.iter()) {
+                                if let Type::ConstValue(v) = a {
+                                    cmap.insert(*p, *v);
+                                }
+                            }
                         }
-                        self.check_call_args(&msig.params, args, span, scopes);
-                        return self.record_expr_ty(span, msig.ret);
+                        let method_args = if msig.gen_order.is_empty() {
+                            Vec::new()
+                        } else {
+                            match self.resolve_method_generic_args(
+                                &msig, generics, args, scopes, span, &tmap, &cmap,
+                            ) {
+                                Some(a) => a,
+                                None => return Type::Error,
+                            }
+                        };
+                        if msig.gen_order.is_empty() {
+                            self.note_call(FnKey::Method(st_sym, *name), span, scopes);
+                        } else {
+                            let method_const_names: HashSet<Sym> = msig
+                                .const_generics
+                                .iter()
+                                .map(|(n, _)| *n)
+                                .collect();
+                            for (gname, garg) in msig.gen_order.iter().zip(method_args.iter()) {
+                                if method_const_names.contains(gname) {
+                                    if let Type::ConstValue(v) = garg {
+                                        cmap.insert(*gname, *v);
+                                    }
+                                } else {
+                                    tmap.insert(*gname, garg.clone());
+                                }
+                            }
+                        }
+                        let iparams: Vec<(Sym, Passing, Type)> = msig
+                            .params
+                            .iter()
+                            .map(|(n, p, t)| {
+                                (*n, *p, t.substitute(&tmap).substitute_consts(&cmap))
+                            })
+                            .collect();
+                        let iret = msig.ret.substitute(&tmap).substitute_consts(&cmap);
+                        if msig.is_mutating {
+                            self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &iparams, span, scopes);
+                        }
+                        self.check_call_args(&iparams, args, span, scopes);
+                        return self.record_expr_ty(span, iret);
                     }
                     self.error(
                         "E0401",
@@ -5221,7 +6094,7 @@ impl<'a> TypeChecker<'a> {
                             self.note_receiver_mut(base, scopes); self.check_receiver_aliasing(base, args, &im.params, span, scopes);
                         }
                         self.check_call_args(&im.params, args, span, scopes);
-                        self.call_targets.insert(
+                        self.set_call_target(
                             (span.lo, span.hi),
                             CallTarget::DynMethod {
                                 iface: isym,
@@ -5282,7 +6155,7 @@ impl<'a> TypeChecker<'a> {
                         return Type::Error;
                     }
                     let inner = self.infer_expr(&args[0].value, scopes);
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::BuiltinSome {
                             inner: inner.clone(),
@@ -5316,7 +6189,7 @@ impl<'a> TypeChecker<'a> {
                     if !self.bitcasts.contains(&pair) {
                         self.bitcasts.push(pair);
                     }
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::BuiltinBitcast {
                             dst: dst.clone(),
@@ -5363,7 +6236,7 @@ impl<'a> TypeChecker<'a> {
                             span,
                         );
                     }
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinCopy);
+                    self.set_call_target((span.lo, span.hi), CallTarget::BuiltinCopy);
                     return self.record_expr_ty(span, Type::Unit);
                 }
                 "idiv" => {
@@ -5377,7 +6250,7 @@ impl<'a> TypeChecker<'a> {
                         self.error("E0403", "idiv() requires matching integer operands", span);
                         return Type::Error;
                     }
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinIdiv);
+                    self.set_call_target((span.lo, span.hi), CallTarget::BuiltinIdiv);
                     return self.record_expr_ty(span, tl);
                 }
                 "thread_id" => {
@@ -5405,7 +6278,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.check_expr(&args[0].value, &Type::Span(Box::new(Type::U8)), scopes);
                     self.uses_pointermath = true;
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::ArenaInit);
+                    self.set_call_target((span.lo, span.hi), CallTarget::ArenaInit);
                     return self.record_expr_ty(span, Type::Arena);
                 }
                 "span_from_raw" => {
@@ -5426,7 +6299,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     };
                     self.uses_pointermath = true;
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::SpanFromRaw { elem: elem.clone() },
                     );
@@ -5440,7 +6313,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     let t1 = self.infer_expr(&args[0].value, scopes);
                     self.check_expr(&args[1].value, &t1, scopes);
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         if is_min {
                             CallTarget::BuiltinMin
@@ -5458,11 +6331,11 @@ impl<'a> TypeChecker<'a> {
                     let t1 = self.infer_expr(&args[0].value, scopes);
                     self.check_expr(&args[1].value, &t1, scopes);
                     self.check_expr(&args[2].value, &t1, scopes);
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinClamp);
+                    self.set_call_target((span.lo, span.hi), CallTarget::BuiltinClamp);
                     return self.record_expr_ty(span, t1);
                 }
                 "enable_ftz_daz" => {
-                    self.call_targets.insert((span.lo, span.hi), CallTarget::BuiltinEnableFtzDaz);
+                    self.set_call_target((span.lo, span.hi), CallTarget::BuiltinEnableFtzDaz);
                     return self.record_expr_ty(span, Type::Unit);
                 }
                 "print" | "println" => {
@@ -5483,7 +6356,7 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
                     }
-                    self.call_targets.insert(
+                    self.set_call_target(
                         (span.lo, span.hi),
                         CallTarget::BuiltinPrint { newline },
                     );
@@ -5513,7 +6386,7 @@ impl<'a> TypeChecker<'a> {
                                 }
                             }
                             self.note_unknown_call(span, scopes);
-                            self.call_targets.insert(
+                            self.set_call_target(
                                 (span.lo, span.hi),
                                 CallTarget::FnPtrCall { is_realtime },
                             );
@@ -5538,16 +6411,10 @@ impl<'a> TypeChecker<'a> {
                 // Check imported public functions (unqualified)
                 for imp in self.ctx.imports.values() {
                     if let Some(ifunc) = imp.pub_funcs.get(&fn_name).cloned() {
-                        self.add_effect(ifunc.effects);
-                        self.check_call_args(&ifunc.params, args, span, scopes);
-                        self.call_targets.insert(
-                            (span.lo, span.hi),
-                            CallTarget::Free {
-                                mangled_name: ifunc.mangled_name,
-                                is_realtime: ifunc.is_realtime,
-                            },
+                        let owner = imp.name.clone();
+                        return self.check_imported_call(
+                            &owner, &ifunc, generics, args, span, scopes,
                         );
-                        return self.record_expr_ty(span, ifunc.ret);
                     }
                     if imp.priv_names.contains(&fn_name) {
                         self.error(
@@ -5582,7 +6449,7 @@ impl<'a> TypeChecker<'a> {
             let sig = self.func_sigs[fid].clone();
             self.note_call(FnKey::Free(fid), span, scopes);
             self.check_call_args(&sig.params, args, span, scopes);
-            self.call_targets.insert(
+            self.set_call_target(
                 (span.lo, span.hi),
                 CallTarget::Free {
                     mangled_name: sig.mangled_name.clone(),
@@ -5626,7 +6493,7 @@ impl<'a> TypeChecker<'a> {
                 let sig = self.func_sigs[fid].clone();
                 self.note_call(FnKey::Free(fid), span, scopes);
                 self.check_call_args(&sig.params, args, span, scopes);
-                self.call_targets.insert(
+                self.set_call_target(
                     (span.lo, span.hi),
                     CallTarget::Free {
                         mangled_name: sig.mangled_name.clone(),
@@ -5794,7 +6661,7 @@ impl<'a> TypeChecker<'a> {
             let mangled_name = self.mono_instances[mono_idx].mangled_name.clone();
             let is_rt = self.mono_instances[mono_idx].is_realtime;
             self.note_call(FnKey::Mono(fid, type_args.clone()), span, scopes);
-            self.call_targets.insert(
+            self.set_call_target(
                 (span.lo, span.hi),
                 CallTarget::Free {
                     mangled_name,
@@ -5817,6 +6684,211 @@ impl<'a> TypeChecker<'a> {
             span,
         );
         Type::Error
+    }
+
+    fn check_imported_call(
+        &mut self,
+        owner: &str,
+        ifunc: &ImportedFunc,
+        generics: &[TypeExpr],
+        args: &[Arg],
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Type {
+        let explicit_generics: Vec<Type> =
+            generics.iter().map(|g| self.resolve_type(g)).collect();
+        if ifunc.gen_order.is_empty() {
+            if !explicit_generics.is_empty() {
+                self.error(
+                    "E0403",
+                    format!(
+                        "function '{}' does not take generic arguments",
+                        self.interner.resolve(ifunc.name)
+                    ),
+                    span,
+                );
+                return Type::Error;
+            }
+            self.add_effect(ifunc.effects);
+            self.check_call_args(&ifunc.params, args, span, scopes);
+            self.set_call_target(
+                (span.lo, span.hi),
+                CallTarget::Free {
+                    mangled_name: ifunc.mangled_name.clone(),
+                    is_realtime: ifunc.is_realtime,
+                },
+            );
+            return self.record_expr_ty(span, ifunc.ret.clone());
+        }
+        if args.len() != ifunc.params.len() {
+            self.error(
+                "E0403",
+                format!(
+                    "expected {} arguments, found {}",
+                    ifunc.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return Type::Error;
+        }
+        if !explicit_generics.is_empty() && explicit_generics.len() != ifunc.gen_order.len() {
+            self.error(
+                "E0403",
+                format!("no matching overload for '{}'", self.interner.resolve(ifunc.name)),
+                span,
+            );
+            return Type::Error;
+        }
+        let arg_tys: Vec<Type> = args
+            .iter()
+            .map(|a| match &a.value {
+                Expr::Unary {
+                    op: UnOp::Addr,
+                    operand,
+                    ..
+                } => self.infer_expr(operand, scopes),
+                e => self.infer_expr(e, scopes),
+            })
+            .collect();
+        let const_names: HashSet<Sym> =
+            ifunc.const_generics.iter().map(|(n, _)| *n).collect();
+        let mut subst: HashMap<Sym, Type> = HashMap::new();
+        let mut cmap: HashMap<Sym, u32> = HashMap::new();
+        let mut bad_explicit = false;
+        if !explicit_generics.is_empty() {
+            for (gname, gt) in ifunc.gen_order.iter().zip(explicit_generics.iter()) {
+                if const_names.contains(gname) {
+                    match gt {
+                        Type::ConstValue(v) if *v >= 1 => {
+                            cmap.insert(*gname, *v);
+                        }
+                        _ => {
+                            self.error(
+                                "E0452",
+                                "const generic argument must be a positive integer literal",
+                                span,
+                            );
+                            bad_explicit = true;
+                        }
+                    }
+                } else if matches!(gt, Type::ConstValue(_)) {
+                    self.error(
+                        "E0452",
+                        "type generic argument must be a type, not an integer literal",
+                        span,
+                    );
+                    bad_explicit = true;
+                } else {
+                    subst.insert(*gname, gt.clone());
+                }
+            }
+            if bad_explicit {
+                return Type::Error;
+            }
+        }
+        let mut ok = true;
+        for (at, (_, _, pt)) in arg_tys.iter().zip(ifunc.params.iter()) {
+            let pt2 = pt.substitute_consts(&cmap);
+            if !Self::unify_param(&pt2, at, &mut subst) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || subst.len() != ifunc.generics.len() || cmap.len() != ifunc.const_generics.len() {
+            if explicit_generics.is_empty() && cmap.len() != ifunc.const_generics.len() {
+                self.error(
+                    "E0452",
+                    format!(
+                        "call to '{}' requires explicit const generic arguments",
+                        self.interner.resolve(ifunc.name)
+                    ),
+                    span,
+                );
+            } else {
+                self.error(
+                    "E0403",
+                    format!("no matching overload for '{}'", self.interner.resolve(ifunc.name)),
+                    span,
+                );
+            }
+            return Type::Error;
+        }
+        let resolved_args: Vec<Type> = ifunc
+            .gen_order
+            .iter()
+            .map(|gname| {
+                if let Some(v) = cmap.get(gname) {
+                    Type::ConstValue(*v)
+                } else {
+                    subst[gname].clone()
+                }
+            })
+            .collect();
+        let type_only_args: Vec<Type> = ifunc
+            .gen_order
+            .iter()
+            .zip(resolved_args.iter())
+            .filter(|(gname, _)| !const_names.contains(gname))
+            .map(|(_, t)| t.clone())
+            .collect();
+        for ((_, constraint), concrete) in ifunc.generics.iter().zip(type_only_args.iter()) {
+            if !self.satisfies_constraint(concrete, *constraint) {
+                self.error(
+                    "E0419",
+                    format!("type '{concrete}' does not satisfy generic constraint"),
+                    span,
+                );
+                return Type::Error;
+            }
+        }
+        let mut subst_map = HashMap::new();
+        for ((gname, _), concrete) in ifunc.generics.iter().zip(type_only_args.iter()) {
+            subst_map.insert(*gname, concrete.clone());
+        }
+        let inst_params: Vec<(Sym, Passing, Type)> = ifunc
+            .params
+            .iter()
+            .map(|(n, p, t)| {
+                (
+                    *n,
+                    *p,
+                    t.substitute(&subst_map).substitute_consts(&cmap),
+                )
+            })
+            .collect();
+        let inst_ret = ifunc
+            .ret
+            .substitute(&subst_map)
+            .substitute_consts(&cmap);
+        self.check_call_args(&inst_params, args, span, scopes);
+        self.requested_func_monos.push((
+            owner.to_string(),
+            FuncMonoKey {
+                name: ifunc.name,
+                type_args: resolved_args.clone(),
+            },
+        ));
+        let eff = ifunc
+            .mono_effects
+            .get(&resolved_args)
+            .copied()
+            .unwrap_or(ifunc.effects);
+        self.add_effect(eff);
+        let base = mangle_pascal_ident(self.interner.resolve(ifunc.name));
+        let codes: Vec<String> = resolved_args
+            .iter()
+            .map(|t| t.mangle_code(self.interner))
+            .collect();
+        let mangled_name = format!("{base}__g{}", codes.join("_"));
+        self.set_call_target(
+            (span.lo, span.hi),
+            CallTarget::Free {
+                mangled_name,
+                is_realtime: ifunc.is_realtime,
+            },
+        );
+        self.record_expr_ty(span, inst_ret)
     }
 
     fn instantiate_mono(
@@ -5898,6 +6970,59 @@ impl<'a> TypeChecker<'a> {
                     false
                 }
             }
+            Type::StructParam {
+                base: pb,
+                type_args: pta,
+                params: pp,
+                const_params: _,
+                ..
+            } => match arg {
+                Type::StructMono {
+                    base: ab,
+                    type_args: ata,
+                    args: ac,
+                    ..
+                } if pb == ab && pta.len() == ata.len() && pp.len() == ac.len() => {
+                    if !pta
+                        .iter()
+                        .zip(ata.iter())
+                        .all(|(p, a)| Self::unify_param(p, a, subst))
+                    {
+                        return false;
+                    }
+                    for (p, a) in pp.iter().zip(ac.iter()) {
+                        if let Type::ConstValue(v) = p {
+                            if *v != *a {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                Type::StructParam {
+                    base: ab,
+                    type_args: ata,
+                    params: ap,
+                    ..
+                } if pb == ab && pta.len() == ata.len() && pp.len() == ap.len() => {
+                    if !pta
+                        .iter()
+                        .zip(ata.iter())
+                        .all(|(p, a)| Self::unify_param(p, a, subst))
+                    {
+                        return false;
+                    }
+                    for (p, a) in pp.iter().zip(ap.iter()) {
+                        if let (Type::ConstValue(pv), Type::ConstValue(av)) = (p, a) {
+                            if pv != av {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
             _ => Self::arg_matches_param(arg, param),
         }
     }

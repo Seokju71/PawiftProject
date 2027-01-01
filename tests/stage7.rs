@@ -46,45 +46,96 @@ func main() -> i32 {
 }
 
 #[test]
-fn const_struct_type_param_rejected_e0452() {
+fn type_param_struct_e2e() {
+    let src = r#"
+struct Box<T: Numeric> {
+  value: T;
+  func get() -> T { return value; }
+  mutating func set(v: T) { value = v; }
+  func pick<U: Numeric>(x: U, y: U) -> U { return x; }
+}
+func wrap<T: Numeric>(v: T) -> Box<T> {
+  return Box<T>(value: v);
+}
+func main() -> i32 {
+  var b: Box<i32> = Box<i32>(value: 5);
+  b.set(7);
+  let r: i32 = b.get();
+  let p: f32 = b.pick::<f32>(1.5f32, 2.5f32);
+  var c: Box<f32> = wrap::<f32>(2.5f32);
+  let r2: f32 = c.get();
+  if r == 7 && p == 1.5f32 && r2 == 2.5f32 { return 0; }
+  return 1;
+}
+"#;
+    assert_eq!(run_pawift_src("type_param_struct", src), Some(0));
+}
+
+#[test]
+fn type_param_struct_constraint_rejected_e0419() {
     assert_diag(
         r#"
-struct Box<T: Numeric> { v: T; }
-func main() -> i32 { return 0; }
+struct Box<T: Numeric> { value: T; }
+func main() -> i32 {
+  let b: Box<String> = Box<String>(value: "x");
+  return 0;
+}
 "#,
-        "E0452",
+        "E0419",
     );
 }
 
 #[test]
-fn const_struct_method_generics_rejected_e0452() {
-    assert_diag(
-        r#"
+fn const_struct_method_generics_e2e() {
+    let src = r#"
 struct Arr<const N: i32> {
   data: [f32; N];
   func pick<T: Numeric>(x: T) -> T { return x; }
 }
-func main() -> i32 { return 0; }
-"#,
-        "E0452",
-    );
+struct Calc {
+  base: i32;
+  func id<T: Numeric>(x: T) -> T { return x; }
+  func plus<const M: i32>(x: i32) -> i32 { return x + M; }
+}
+func main() -> i32 {
+  var buf: [f32; 2] = [1.0f32, 2.0f32];
+  var a: Arr<2> = Arr<2>(data: buf);
+  let x: i32 = a.pick::<i32>(4);
+  let y: f32 = 1.5f32;
+  let z: f32 = a.pick(y);
+  let c: Calc = Calc(base: 1);
+  let u: i32 = c.id::<i32>(5);
+  let v: i32 = c.plus::<3>(4);
+  if x == 4 && z == 1.5f32 && u == 5 && v == 7 { return 0; }
+  return 1;
+}
+"#;
+    assert_eq!(run_pawift_src("method_generics", src), Some(0));
 }
 
 #[test]
-fn const_struct_iface_conformance_rejected_e0452() {
-    assert_diag(
-        r#"
+fn const_struct_iface_conformance_e2e() {
+    let src = r#"
 interface SumI {
   func sum() -> f32;
 }
 struct Arr<const N: i32>: SumI {
   data: [f32; N];
-  func sum() -> f32 { return data[0]; }
+  func sum() -> f32 {
+    var s: f32 = 0.0f32;
+    for i: i32 in 0..<N { s = s + data[i]; }
+    return s;
+  }
 }
-func main() -> i32 { return 0; }
-"#,
-        "E0452",
-    );
+func main() -> i32 {
+  var buf: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32];
+  var a: Arr<4> = Arr<4>(data: buf);
+  let d: dyn SumI = &a as dyn SumI;
+  if d.sum() == 10.0f32 { return 0; }
+  return 1;
+}
+"#;
+    assert_eq!(run_pawift_src("const_iface_dyn", src), Some(0));
 }
 
 #[test]

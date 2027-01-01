@@ -11,13 +11,6 @@ use crate::ty::{
 #[derive(Debug, Clone, Default)]
 pub struct EmitOptions {
     pub use_visibility: bool,
-    /// Type aliases already declared by an imported unit (or the runtime).
-    /// The emitter references them instead of re-declaring a distinct type.
-    pub skip_type_aliases: HashSet<String>,
-    /// Transitive provider units needed in the FPC `uses` clause so imported
-    /// type aliases resolve (for example a unit re-exposing a Result type
-    /// originally declared by an ancestor unit).
-    pub extra_uses: Vec<String>,
 }
 
 pub fn emit(unit: &Unit, interner: &Interner) -> String {
@@ -47,7 +40,7 @@ struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     fn type_skipped(&self, alias: &str) -> bool {
-        self.opts.skip_type_aliases.contains(alias) || is_rt_shared_type(alias)
+        !self.unit.local_type_aliases.contains(alias) || is_rt_shared_type(alias)
     }
 
     fn emit_program(&mut self) -> String {
@@ -109,7 +102,7 @@ impl<'a> Emitter<'a> {
                 deps.push(imp.clone());
             }
         }
-        for imp in &self.opts.extra_uses {
+        for imp in &self.unit.alias_uses {
             if !deps.contains(imp) {
                 deps.push(imp.clone());
             }
@@ -135,7 +128,7 @@ impl<'a> Emitter<'a> {
             || self.unit.res_types.keys().any(|k| !self.type_skipped(k))
             || self.unit.fn_ptr_types.keys().any(|k| !self.type_skipped(k))
             || program.decls.iter().any(|d| match d {
-                Decl::Struct(s) => is_visible_in_iface(s.name),
+                Decl::Struct(s) => !s.is_generic && is_visible_in_iface(s.name),
                 Decl::Enum(e) => is_visible_in_iface(e.name),
                 Decl::Interface(i) => is_visible_in_iface(i.name),
                 _ => false,
@@ -243,7 +236,7 @@ impl<'a> Emitter<'a> {
                         first_block = false;
                         self.emit_enum_type(e, &mut out);
                     }
-                    Decl::Struct(s) if is_visible_in_iface(s.name) => {
+                    Decl::Struct(s) if !s.is_generic && is_visible_in_iface(s.name) => {
                         if !first_block {
                             out.push('\n');
                         }
@@ -403,12 +396,22 @@ impl<'a> Emitter<'a> {
             // U6: @pub struct constructor prototypes in interface
             for decl in &program.decls {
                 if let Decl::Struct(s) = decl {
-                    if is_visible_in_iface(s.name)
-                        && !s.generics.iter().any(|g| g.is_const)
-                    {
+                    if is_visible_in_iface(s.name) && !s.is_generic {
                         let _ = writeln!(out, "{};", self.emit_struct_ctor_header(s, false));
                         emitted_proto = true;
                     }
+                }
+            }
+            // Owned cross-unit const-generic struct constructors must be
+            // callable from consuming units.
+            for mono in &self.unit.struct_monos {
+                if has_main || !self.opts.use_visibility || mono.is_pub {
+                    let _ = writeln!(
+                        out,
+                        "{};",
+                        self.emit_struct_mono_ctor_header(mono, false)
+                    );
+                    emitted_proto = true;
                 }
             }
             for decl in program.decls.iter() {
@@ -440,7 +443,7 @@ impl<'a> Emitter<'a> {
             // Private types in implementation
             if self.opts.use_visibility {
                 let has_priv_types = program.decls.iter().any(|d| match d {
-                    Decl::Struct(s) => !is_visible_in_iface(s.name),
+                    Decl::Struct(s) => !s.is_generic && !is_visible_in_iface(s.name),
                     Decl::Enum(e) => !is_visible_in_iface(e.name),
                     Decl::Interface(i) => !is_visible_in_iface(i.name),
                     _ => false,
@@ -460,7 +463,7 @@ impl<'a> Emitter<'a> {
                                 first_block = false;
                                 self.emit_enum_type(e, &mut out);
                             }
-                            Decl::Struct(s) if !is_visible_in_iface(s.name) => {
+                            Decl::Struct(s) if !s.is_generic && !is_visible_in_iface(s.name) => {
                                 if !first_block { out.push('\n'); }
                                 first_block = false;
                                 self.emit_struct_type(s, &mut out);
@@ -651,6 +654,9 @@ impl<'a> Emitter<'a> {
                 }
                 Decl::Struct(s) => {
                     for m in &s.methods {
+                        if !m.generics.is_empty() {
+                            continue;
+                        }
                         if let Some(body) = &m.body {
                             let mut targets = Vec::new();
                             collect_block_free_targets(body, &mut targets);
@@ -676,6 +682,17 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for inst in &self.unit.mono_method_instances {
+            if let Some(body) = &inst.body {
+                let mut targets = Vec::new();
+                collect_block_free_targets(body, &mut targets);
+                for mangled_name in targets {
+                    if let Some(&(target_fid, _)) = name_to_decl.get(&mangled_name) {
+                        needs_forward.insert(target_fid);
+                    }
+                }
             }
         }
         if !needs_forward.is_empty() {
@@ -747,10 +764,13 @@ impl<'a> Emitter<'a> {
         // Struct methods
         for decl in &program.decls {
             if let Decl::Struct(s) = decl {
-                if s.is_const_generic {
+                if s.is_generic {
                     continue;
                 }
                 for m in &s.methods {
+                    if !m.generics.is_empty() {
+                        continue;
+                    }
                     if m.body.is_some() {
                         out.push_str(&self.emit_method(s.name, m));
                         out.push('\n');
@@ -769,58 +789,109 @@ impl<'a> Emitter<'a> {
 
         // Dyn thunks, VTable consts, and TDyn<I>_make
         let mut vtable_consts = Vec::new();
+        let mut dyn_structs: Vec<(String, String, Vec<Sym>)> = Vec::new();
         for decl in &program.decls {
             if let Decl::Struct(s) = decl {
-                let sname = self.interner.resolve(s.name);
-                for &isym in &s.ifaces {
-                    if let Some(idef) = self.unit.interface_defs.get(&isym) {
-                        let iname = self.interner.resolve(isym);
-                        let mut field_inits = Vec::new();
-                        for im in &idef.methods {
-                            let mname = mangle_pascal_ident(self.interner.resolve(im.name));
-                            let thunk_name = format!("thunk_T{sname}_{iname}_{mname}");
-                            let extra_params = self.format_thunk_params(&im.params);
-                            let call_args: Vec<String> = im
-                                .params
-                                .iter()
-                                .map(|(pn, _, _)| mangle_pascal_ident(self.interner.resolve(*pn)))
-                                .collect();
-                            let call_suffix = if call_args.is_empty() {
-                                String::new()
-                            } else {
-                                format!("({})", call_args.join(", "))
-                            };
-                            if im.ret == Type::Unit {
-                                let _ = writeln!(
-                                    out,
-                                    "procedure {thunk_name}(Data: Pointer{extra_params});"
-                                );
-                                out.push_str("var\n");
-                                let _ = writeln!(out, "  P: P{sname};");
-                                out.push_str("begin\n");
-                                let _ = writeln!(out, "  P := P{sname}(Data);");
-                                let _ = writeln!(out, "  P^.{mname}{call_suffix};");
-                                out.push_str("end;\n\n");
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "function {thunk_name}(Data: Pointer{extra_params}): {};",
-                                    im.ret.pascal_type(self.interner)
-                                );
-                                out.push_str("var\n");
-                                let _ = writeln!(out, "  P: P{sname};");
-                                out.push_str("begin\n");
-                                let _ = writeln!(out, "  P := P{sname}(Data);");
-                                let _ = writeln!(out, "  Result := P^.{mname}{call_suffix};");
-                                out.push_str("end;\n\n");
-                            }
-                            field_inits.push(format!("{mname}: @{thunk_name}"));
+                if !s.is_generic && !s.ifaces.is_empty() {
+                    let sname = self.interner.resolve(s.name);
+                    dyn_structs.push((
+                        format!("T{sname}"),
+                        format!("P{sname}"),
+                        s.ifaces.clone(),
+                    ));
+                }
+            }
+        }
+        for mono in &self.unit.struct_monos {
+            if mono.ifaces.is_empty() {
+                continue;
+            }
+            let all_emitted = mono.ifaces.iter().all(|isym| {
+                self.unit
+                    .interface_defs
+                    .get(isym)
+                    .map(|idef| {
+                        idef.methods.iter().all(|im| {
+                            self.unit.mono_method_instances.iter().any(|inst| {
+                                inst.base == mono.base
+                                    && inst.type_args == mono.type_args
+                                    && inst.const_args == mono.args
+                                    && inst.method == im.name
+                                    && inst.method_args.is_empty()
+                                    && inst.pascal_type == mono.pascal_name
+                                    && inst.body.is_some()
+                            })
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if !all_emitted {
+                continue;
+            }
+            let ptr_name = format!("P{}", &mono.pascal_name[1..]);
+            dyn_structs.push((mono.pascal_name.clone(), ptr_name, mono.ifaces.clone()));
+        }
+        let mut imported_ifaces: Vec<(String, Vec<Sym>)> = self
+            .unit
+            .imported_mono_ifaces
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        imported_ifaces.sort_by(|a, b| a.0.cmp(&b.0));
+        for (pascal_name, ifaces) in imported_ifaces {
+            let ptr_name = format!("P{}", &pascal_name[1..]);
+            dyn_structs.push((pascal_name, ptr_name, ifaces));
+        }
+        for (pascal_name, ptr_name, ifaces) in dyn_structs {
+            for isym in ifaces {
+                if let Some(idef) = self.unit.interface_defs.get(&isym) {
+                    let iname = self.interner.resolve(isym);
+                    let mut field_inits = Vec::new();
+                    for im in &idef.methods {
+                        let mname = mangle_pascal_ident(self.interner.resolve(im.name));
+                        let thunk_name =
+                            format!("thunk_{pascal_name}_{iname}_{mname}");
+                        let extra_params = self.format_thunk_params(&im.params);
+                        let call_args: Vec<String> = im
+                            .params
+                            .iter()
+                            .map(|(pn, _, _)| mangle_pascal_ident(self.interner.resolve(*pn)))
+                            .collect();
+                        let call_suffix = if call_args.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({})", call_args.join(", "))
+                        };
+                        if im.ret == Type::Unit {
+                            let _ = writeln!(
+                                out,
+                                "procedure {thunk_name}(Data: Pointer{extra_params});"
+                            );
+                            out.push_str("var\n");
+                            let _ = writeln!(out, "  P: {ptr_name};");
+                            out.push_str("begin\n");
+                            let _ = writeln!(out, "  P := {ptr_name}(Data);");
+                            let _ = writeln!(out, "  P^.{mname}{call_suffix};");
+                            out.push_str("end;\n\n");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "function {thunk_name}(Data: Pointer{extra_params}): {};",
+                                im.ret.pascal_type(self.interner)
+                            );
+                            out.push_str("var\n");
+                            let _ = writeln!(out, "  P: {ptr_name};");
+                            out.push_str("begin\n");
+                            let _ = writeln!(out, "  P := {ptr_name}(Data);");
+                            let _ = writeln!(out, "  Result := P^.{mname}{call_suffix};");
+                            out.push_str("end;\n\n");
                         }
-                        vtable_consts.push(format!(
-                            "  VTable_T{sname}_{iname}: TVTable_{iname} = ({});",
-                            field_inits.join("; ")
-                        ));
+                        field_inits.push(format!("{mname}: @{thunk_name}"));
                     }
+                    vtable_consts.push(format!(
+                        "  VTable_{pascal_name}_{iname}: TVTable_{iname} = ({});",
+                        field_inits.join("; ")
+                    ));
                 }
             }
         }
@@ -832,18 +903,40 @@ impl<'a> Emitter<'a> {
             }
             out.push('\n');
         }
-        for decl in &program.decls {
-            if let Decl::Interface(i) = decl {
-                let iname = self.interner.resolve(i.name);
-                let _ = writeln!(
-                    out,
-                    "function TDyn{iname}_make(VTable: Pointer; Data: Pointer): TDyn{iname}; inline;"
-                );
-                out.push_str("begin\n");
-                out.push_str("  Result.VTable := VTable;\n");
-                out.push_str("  Result.Data := Data;\n");
-                out.push_str("end;\n\n");
-            }
+        let local_ifaces: HashSet<Sym> = program
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Interface(i) => Some(i.name),
+                _ => None,
+            })
+            .collect();
+        let mut dyn_iface_names: Vec<String> = program
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Interface(i) => Some(self.interner.resolve(i.name).to_string()),
+                _ => None,
+            })
+            .collect();
+        let mut extra_dyn_ifaces: Vec<String> = self
+            .unit
+            .interface_defs
+            .keys()
+            .filter(|s| !local_ifaces.contains(s))
+            .map(|s| self.interner.resolve(*s).to_string())
+            .collect();
+        extra_dyn_ifaces.sort();
+        dyn_iface_names.extend(extra_dyn_ifaces);
+        for iname in dyn_iface_names {
+            let _ = writeln!(
+                out,
+                "function TDyn{iname}_make(VTable: Pointer; Data: Pointer): TDyn{iname}; inline;"
+            );
+            out.push_str("begin\n");
+            out.push_str("  Result.VTable := VTable;\n");
+            out.push_str("  Result.Data := Data;\n");
+            out.push_str("end;\n\n");
         }
 
         // Functions & monomorphized instances in source declaration order
@@ -998,7 +1091,7 @@ impl<'a> Emitter<'a> {
             }
             for inst in &self.unit.mono_method_instances {
                 if inst.pascal_type == mono.pascal_name {
-                    let mname = mangle_pascal_ident(self.interner.resolve(inst.method));
+                    let mname = &inst.pascal_method;
                     let params_str = self.format_params(&inst.params);
                     if inst.ret == Type::Unit {
                         let _ = writeln!(out, "      procedure {mname}{params_str};");
@@ -1016,28 +1109,36 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn emit_struct_mono_ctor_header(
+        &self,
+        mono: &StructMonoDef,
+        include_inline: bool,
+    ) -> String {
+        let params: Vec<String> = mono
+            .fields
+            .iter()
+            .map(|(fsym, fty)| {
+                let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
+                let is_big = fty
+                    .size_of(&self.unit.struct_defs, &self.unit.enum_defs)
+                    .map(|sz| sz > 64)
+                    .unwrap_or(false);
+                let prefix = if is_big { "const " } else { "" };
+                format!("{prefix}{fname}: {}", fty.pascal_type(self.interner))
+            })
+            .collect();
+        let inline_suffix = if include_inline { "; inline" } else { "" };
+        format!(
+            "function {}_init({}): {}{inline_suffix}",
+            mono.pascal_name,
+            params.join("; "),
+            mono.pascal_name
+        )
+    }
+
     fn emit_struct_mono_ctors(&self, out: &mut String) {
         for mono in &self.unit.struct_monos {
-            let params: Vec<String> = mono
-                .fields
-                .iter()
-                .map(|(fsym, fty)| {
-                    let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
-                    let is_big = fty
-                        .size_of(&self.unit.struct_defs, &self.unit.enum_defs)
-                        .map(|sz| sz > 64)
-                        .unwrap_or(false);
-                    let prefix = if is_big { "const " } else { "" };
-                    format!("{prefix}{fname}: {}", fty.pascal_type(self.interner))
-                })
-                .collect();
-            let _ = writeln!(
-                out,
-                "function {}_init({}): {}; inline;",
-                mono.pascal_name,
-                params.join("; "),
-                mono.pascal_name
-            );
+            let _ = writeln!(out, "{};", self.emit_struct_mono_ctor_header(mono, true));
             out.push_str("begin\n");
             for (fsym, _) in &mono.fields {
                 let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
@@ -1048,9 +1149,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_type(&self, s: &StructDecl, out: &mut String) {
-        // Const-generic templates have no direct Pascal type; each
+        // Generic struct templates have no direct Pascal type; each
         // monomorphization is emitted separately (emit_struct_mono_types).
-        if s.is_const_generic {
+        if s.is_generic {
             return;
         }
         let sname = self.interner.resolve(s.name);
@@ -1060,6 +1161,9 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "      {fname}: {};", fty.pascal_type(self.interner));
         }
         for m in &s.methods {
+            if !m.generics.is_empty() {
+                continue;
+            }
             let mname = mangle_pascal_ident(self.interner.resolve(m.name));
             let params_str = self.format_params(&m.params);
             if m.ret == Type::Unit {
@@ -1070,6 +1174,22 @@ impl<'a> Emitter<'a> {
                     "      function {mname}{params_str}: {};",
                     m.ret.pascal_type(self.interner)
                 );
+            }
+        }
+        let tname = format!("T{sname}");
+        for inst in &self.unit.mono_method_instances {
+            if inst.pascal_type == tname && !inst.method_args.is_empty() {
+                let mname = &inst.pascal_method;
+                let params_str = self.format_params(&inst.params);
+                if inst.ret == Type::Unit {
+                    let _ = writeln!(out, "      procedure {mname}{params_str};");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "      function {mname}{params_str}: {};",
+                        inst.ret.pascal_type(self.interner)
+                    );
+                }
             }
         }
         let _ = writeln!(out, "    end;");
@@ -1099,7 +1219,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_ctor(&self, s: &StructDecl, out: &mut String) {
-        if s.is_const_generic {
+        if s.is_generic {
             return;
         }
         let _ = writeln!(out, "{};", self.emit_struct_ctor_header(s, true));
@@ -1327,7 +1447,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_mono_method(&self, inst: &MonoMethodInstance) -> String {
-        let mname = mangle_pascal_ident(self.interner.resolve(inst.method));
+        let mname = &inst.pascal_method;
         let params_str = self.format_params(&inst.params);
         let inline_suffix = if inst.is_inline { "; inline" } else { "" };
         let header = if inst.ret == Type::Unit {
@@ -1595,7 +1715,7 @@ impl<'a> FnEmitter<'a> {
             let ind = Self::indent(depth);
             for arg in args {
                 let sp = arg.value.span();
-                if let Some((ssym, isym)) = arg.value.meta().dyn_cast {
+                if let Some((recv_ty, isym)) = arg.value.meta().dyn_cast.as_ref() {
                     if let Expr::Cast { expr: inner, .. } = &arg.value {
                         if let Expr::Unary {
                             op: UnOp::Addr,
@@ -1603,13 +1723,13 @@ impl<'a> FnEmitter<'a> {
                             ..
                         } = inner.as_ref()
                         {
-                            let sname = self.emitter.interner.resolve(ssym);
-                            let iname = self.emitter.interner.resolve(isym);
+                            let pname = recv_ty.pascal_type(self.emitter.interner);
+                            let iname = self.emitter.interner.resolve(*isym);
                             let op_str = self.emit_expr(operand, depth, &HashMap::new());
-                            let tmp = self.get_temp(Type::DynInterface(isym));
+                            let tmp = self.get_temp(Type::DynInterface(*isym));
                             let _ = writeln!(
                                 self.body,
-                                "{ind}{tmp} := TDyn{iname}_make(@VTable_T{sname}_{iname}, @{op_str});"
+                                "{ind}{tmp} := TDyn{iname}_make(@VTable_{pname}_{iname}, @{op_str});"
                             );
                             pre.insert((sp.lo, sp.hi), tmp);
                         }
@@ -2240,6 +2360,16 @@ impl<'a> FnEmitter<'a> {
                                 .collect();
                             return format!("{mangled_name}({})", parts.join(", "));
                         }
+                        CallTarget::Method { name, .. } => {
+                            if let Expr::Member { base, .. } = callee.as_ref() {
+                                let b = self.emit_expr(base, depth, pre);
+                                let parts: Vec<String> = args
+                                    .iter()
+                                    .map(|a| self.emit_expr(&a.value, depth, pre))
+                                    .collect();
+                                return format!("{b}.{name}({})", parts.join(", "));
+                            }
+                        }
                         CallTarget::DynMethod { iface, method, .. } => {
                             if let Expr::Member { base, .. } = callee.as_ref() {
                                 let b = self.emit_expr(base, depth, pre);
@@ -2650,17 +2780,17 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Expr::Cast { expr: inner_expr, .. } => {
-                if let Some((ssym, isym)) = expr.meta().dyn_cast {
+                if let Some((recv_ty, isym)) = expr.meta().dyn_cast.as_ref() {
                     if let Expr::Unary {
                         op: UnOp::Addr,
                         operand,
                         ..
                     } = inner_expr.as_ref()
                     {
-                        let sname = self.emitter.interner.resolve(ssym);
-                        let iname = self.emitter.interner.resolve(isym);
+                        let pname = recv_ty.pascal_type(self.emitter.interner);
+                        let iname = self.emitter.interner.resolve(*isym);
                         let op_str = self.emit_expr(operand, depth, pre);
-                        return format!("TDyn{iname}_make(@VTable_T{sname}_{iname}, @{op_str})");
+                        return format!("TDyn{iname}_make(@VTable_{pname}_{iname}, @{op_str})");
                     }
                 }
                 let dst = expr.meta().ty.clone();
