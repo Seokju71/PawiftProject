@@ -1,4 +1,4 @@
-// Standard library: Track B (@cold) string utilities
+// Standard library: Track B (@cold) string utilities and StringBuilder
 module str;
 
 @pub
@@ -168,4 +168,115 @@ func parse_f32(s: String) -> Result<f32, ParseError> {
     return err(ParseError.invalid);
   }
   return ok(v);
+}
+
+// Growable UTF-8 byte builder. Like [T] it carries the Alloc effect, so all
+// methods are @cold. Use build() once at the end to materialize a String.
+@pub
+struct StringBuilder {
+  data: [u8];
+
+  @pub
+  @cold
+  mutating func clear() {
+    data.clear();
+  }
+
+  @pub
+  @cold
+  func len() -> i32 {
+    return data.len;
+  }
+
+  @pub
+  @cold
+  func is_empty() -> bool {
+    return data.len == 0;
+  }
+
+  @pub
+  @cold
+  mutating func push_byte(b: u8) {
+    data.push(b);
+  }
+
+  @pub
+  @cold
+  mutating func push_bytes(src: Span<u8>) {
+    for i: i32 in 0..<src.len {
+      data.push(src[i]);
+    }
+  }
+
+  @pub
+  @cold
+  mutating func push_str(s: String) {
+    let src: Span<u8> = s.bytes();
+    for i: i32 in 0..<src.len {
+      data.push(src[i]);
+    }
+  }
+
+  @pub
+  @cold
+  mutating func push_i32(v: i32) {
+    if v == 0 {
+      data.push(48);
+      return;
+    }
+    var n: i32 = v;
+    if n < 0 {
+      data.push(45);
+      if n == -2147483648 {
+        let min_digits: Span<u8> = "2147483648".bytes();
+        for i: i32 in 0..<min_digits.len {
+          data.push(min_digits[i]);
+        }
+        return;
+      }
+      n = -n;
+    }
+    var digits: [u8];
+    let base: i32 = 10;
+    var count: i32 = 0;
+    while n > 0 {
+      let q: i32 = idiv(n, base);
+      let d: i32 = n - q * base;
+      digits.push((48 + d) as u8);
+      count = count + 1;
+      n = q;
+    }
+    while count > 0 {
+      count = count - 1;
+      data.push(digits[count]);
+    }
+  }
+
+  @pub
+  @cold
+  func build() -> String {
+    var out: String = "";
+    let n: i32 = data.len;
+    @pas {
+      System.SetLength(out, n);
+      if n > 0 then
+        System.Move(data[0], out[1], n);
+    }
+    return out;
+  }
+}
+
+@pub
+@cold
+func sb_new() -> StringBuilder {
+  var d: [u8];
+  return StringBuilder(data: d);
+}
+
+@pub
+@cold
+func sb_from(s: String) -> StringBuilder {
+  var b: StringBuilder = sb_new();
+  b.push_str(s);
+  return b;
 }

@@ -37,7 +37,8 @@
 
 ## 2. 표준 라이브러리 모듈 (`/lib/`, `-I` 없이 자동 import)
 
-- **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_f32`. 파싱 함수는 `Result<T, ParseError>`를 반환한다.
+- **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_f32`. 파싱 함수는 `Result<T, ParseError>`를 반환한다. 문자열 빌더 `StringBuilder`(`sb_new()`, `sb_from(s)`, `push_byte`, `push_bytes`, `push_str`, `push_i32`, `len`, `is_empty`, `clear`, `build() -> String`)를 포함하며, `[u8]` 백킹으로 `Alloc` effect를 가져 `@realtime`에서 호출하면 `E0301`이다.
+- **`import test;`** (`@cold`): fail-fast 테스트 단언 모듈. `assert_true`, `assert_false`, `assert_eq_bool`, `assert_eq_i32`, `assert_ne_i32`, `assert_eq_f32`, `assert_near_f32(actual, expected, eps)`, `assert_eq_str`, `fail(message)`. 실패 시 진단을 출력하고 `rt_trap()`(종료 코드 1)으로 즉시 중단한다. `pawift test` 또는 `pawift run`에서 종료 코드로 성공/실패를 판정한다. `@realtime`에서 호출하면 `E0301`이다.
 - **`import fixed_str;`** (`@realtime`): `FixedStr64`(64B 스택), `fixed_str64_empty()`, `.clear()`, `.push_byte(b)`, `.push_bytes(Span<u8>)`, `.equals(Span<u8>)`.
 - **`import math;`** (`@realtime`, 외부 의존성 0):
   - 상수: `PI_F32`, `TAU_F32`, `HALF_PI_F32`, `LN2_F32`, `LN10_F32`, `PI_F64`, `TAU_F64`
