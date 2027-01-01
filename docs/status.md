@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 201개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 204개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 갱신), 로컬 작업 트리 클린.
@@ -37,12 +37,12 @@
 - 표준 라이브러리 확장: `lib/str.sw`에 `StringBuilder`(`sb_new`/`sb_from`, `push_byte`/`push_bytes`/`push_str`/`push_i32`, `len`/`is_empty`/`clear`, `build`) 추가, `lib/test.sw`에 fail-fast 테스트 단언 모듈(`assert_true`/`assert_false`/`assert_eq_bool`/`assert_eq_i32`/`assert_ne_i32`/`assert_eq_f32`/`assert_near_f32`/`assert_eq_str`/`fail`) 추가. 둘 다 `@cold`이며 `@realtime` 호출은 `E0301`. `tests/stdlib.rs`(3개) 검증 추가.
 - 로컬 고정 배열 리터럴 승격 수정: 구조체/확장 메서드, 제네릭 함수, 제네릭 구조체 메서드, 함수 리터럴 본문에도 `_c_*` 상수 승격을 적용하고 이름을 함수별로 고유화(`_c_a_0`, `_c_a_1`)해 메서드 내 `[0, ...]` 리터럴이 `0`으로 방출되던 문제와 동명 로컬 충돌을 해결. `tests/ir.rs`(5개), `tests/stage7.rs`(13개) 검증 확대.
 - Parse, Don't Validate 1차 적용: `@opaque struct` 속성(정의 유닛 밖 필드 접근·리터럴 생성 `E0442`, 메서드/전달은 허용)을 언어에 추가하고 `lib/params.sw`에 핵심 파라미터 타입 `SampleRate`(`1..=768000`), `FrameCount`(`1..=1048576`), `CutoffHz`(`0 < hz < sr/2`)와 `Result<T, ParamError>` 파서, `@realtime @inline` 접근자를 구현. `@realtime` 경계 규칙은 완화하지 않고 유지하며, 접근자는 `@realtime`에서 동작하고 금지 effect(`E0301`)와 `@opaque` 필드 접근(`E0442`)은 계속 거부됨을 회귀 검증. `tests/params.rs`(5개) 추가.
-- `pawift fmt`는 여전히 트레일링 공백 정리 수준(후속 과제).
+- 툴링 1차: `pawift lsp` stdio LSP 서버 추가(실제 멀티유닛 타입체커 기반 진단, hover, completion, definition(교차 유닛 포함), documentSymbol, full-document formatting), `src/fmt.rs` 보수적 포매터(2-space 중첩 들여쓰기, trailing 공백/CRLF 정리, 멀티라인 문자열·`@pas` 블록 원문 보존) 도입. VS Code 확장을 LSP 클라이언트로 갱신(진단/호버/완성/정의/개요/포맷팅, 서버 재시작·문서 포맷 명령)하고 문법/스니펫 갱신 후 `.vsix`·TextMate 번들 재빌드. `tests/tooling.rs`(3개) 검증 추가.
 
 범용 언어 방향 결정: [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md)(ARC Track B, FPC+IR 후 C 실험, `Result`/교차 유닛 타입 동일성 우선, Track B 한정 문법 완화, CLI/개발도구 타깃). Phase 0 결과와 Phase 1a 범위는 [decisions/0006-typed-ir-scope.md](decisions/0006-typed-ir-scope.md) 참조.
 
 남은 과제 (우선순위 순):
-1. **툴링**: 실질적 포매터, LSP, 패키지 의존성.
+1. **툴링**: 패키지 의존성(`pawift.toml` 의존성+락). 포매터·LSP·VS Code 연동은 1차 완료.
 2. **Apple Silicon(ARM64)**: `-CfSSE42` 생략은 완료. 남은 것: FPCR 기반 FTZ/DAZ asm, ARM64 실측.
 
 표준 라이브러리는 `Vec<T>`/`Map<K, V>` 제네릭 컬렉션, `fs`(`Result<String, IoError>` API), `sync`(SPSC/MPSC 링버퍼, `Send`/`Sync`), `StringBuilder`, `test` 단언 모듈, `params` 검증 타입까지 완료.
@@ -51,7 +51,7 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 201개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 204개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 
@@ -70,7 +70,9 @@ cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 | `src/lower.rs` | AST + `CheckedProgram` → `ir::Unit` 하향, 별칭/정적 상수 사전 수집, `link_project` 전역 모노/별칭 소유권 귀속 |
 | `src/emit.rs` | `ir::Unit`만 소비하는 Free Pascal 방출기(수치 가드, 모노 struct/func/메서드, const 치환) |
 | `src/parser.rs` / `src/ast.rs` | `const` 제네릭 파라미터, `TypeExpr::ConstArg` 파싱 |
-| `src/main.rs` | fpc 호출 플래그(x86_64에서만 `-CfSSE42`) |
+| `src/main.rs` | fpc 호출 플래그(x86_64에서만 `-CfSSE42`), CLI 명령(`lsp`/`fmt` 포함) |
+| `src/fmt.rs` | 소스 포매터(`format_source`) |
+| `src/lsp.rs` | stdio LSP 서버(JSON-RPC, 진단/hover/completion/definition/symbol/formatting) |
 | `runtime/s2p_rt.pas` | TLS thread id, Arena Owner/claim, `rt_guard_*` 헬퍼 |
 | `lib/sync.sw` | SPSC `RingBufferF32`, MPSC `MpscRingBufferF32`(Vyukov sequence, `@send @sync`), atomic helpers |
 | `lib/str.sw` | `@cold` 문자열 유틸, `ParseError`, `StringBuilder` |
@@ -78,5 +80,5 @@ cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 | `lib/params.sw` | `@opaque` 검증 DSP 파라미터(`SampleRate`/`FrameCount`/`CutoffHz`)와 파서 |
 | `lib/fs.sw` | Track B 파일 읽기/쓰기(`read_text`/`write_text`, 상태 코드) |
 | `lib/vec.sw` / `lib/map.sw` | Track B 제네릭 컬렉션 `Vec<T>` / 선형 스캔 `Map<K, V>` |
-| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3), `tests/params.rs` (5) | 단계별 신규 테스트 |
+| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3), `tests/params.rs` (5), `tests/tooling.rs` (3) | 단계별 신규 테스트 |
 | `.github/workflows/ci.yml` | Linux FPC 버전 매트릭스 CI(macOS/Windows 보류) |

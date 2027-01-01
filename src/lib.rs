@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod diag;
 pub mod emit;
+pub mod fmt;
 pub mod ir;
 pub mod lower;
 pub mod lexer;

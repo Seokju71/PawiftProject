@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """Build a valid VS Code .vsix package for Pawift without external dependencies."""
+import json
 import os
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-OUT_VSIX = os.path.join(ROOT, "pawift-0.1.0.vsix")
+PKG = json.load(open(os.path.join(ROOT, "package.json"), encoding="utf-8"))
+VERSION = PKG.get("version", "0.1.0")
+DISPLAY_NAME = PKG.get("displayName", "Pawift Language Support")
+DESCRIPTION = PKG.get(
+    "description",
+    "Pawift language support for Visual Studio Code.",
+)
+OUT_VSIX = os.path.join(ROOT, f"pawift-{VERSION}.vsix")
 
 CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -15,14 +23,14 @@ CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
 </Types>
 """
 
-VSIX_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+VSIX_MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="en-US" Id="pawift" Version="0.1.0" Publisher="pawift-lang"/>
-    <DisplayName>Pawift Language Support</DisplayName>
-    <Description xml:space="preserve">Syntax highlighting, snippets, and Run/Build/Check commands for the Pawift (.sw) programming language.</Description>
-    <Tags>pawift,swift,pascal,dsp,realtime</Tags>
-    <Categories>Programming Languages,Snippets</Categories>
+    <Identity Language="en-US" Id="pawift" Version="{VERSION}" Publisher="pawift-lang"/>
+    <DisplayName>{DISPLAY_NAME}</DisplayName>
+    <Description xml:space="preserve">{DESCRIPTION}</Description>
+    <Tags>pawift,swift,pascal,dsp,realtime,lsp</Tags>
+    <Categories>Programming Languages,Linters,Formatters,Snippets</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.75.0"/>

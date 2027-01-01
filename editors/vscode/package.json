@@ -1,7 +1,7 @@
 {
   "name": "pawift",
   "displayName": "Pawift Language Support",
-  "description": "Syntax highlighting, snippets, and Run/Build/Check commands for the Pawift (.sw) programming language.",
+  "description": "Pawift language support: syntax highlighting, LSP diagnostics/hover/completion/definition/outline/formatting, snippets, and Run/Build/Check commands.",
   "version": "0.1.0",
   "publisher": "pawift-lang",
   "license": "MIT",
@@ -10,6 +10,8 @@
   },
   "categories": [
     "Programming Languages",
+    "Linters",
+    "Formatters",
     "Snippets"
   ],
   "activationEvents": [
@@ -17,7 +19,9 @@
     "onCommand:pawift.runFile",
     "onCommand:pawift.buildFile",
     "onCommand:pawift.buildRelease",
-    "onCommand:pawift.checkFile"
+    "onCommand:pawift.checkFile",
+    "onCommand:pawift.restartServer",
+    "onCommand:pawift.formatDocument"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -54,6 +58,11 @@
           "type": "string",
           "default": "pawift",
           "description": "Path to the pawift compiler executable."
+        },
+        "pawift.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Pawift language server (diagnostics, hover, completion, go-to-definition, outline, formatting)."
         }
       }
     },
@@ -74,6 +83,14 @@
       {
         "command": "pawift.checkFile",
         "title": "Pawift: Check Current File"
+      },
+      {
+        "command": "pawift.restartServer",
+        "title": "Pawift: Restart Language Server"
+      },
+      {
+        "command": "pawift.formatDocument",
+        "title": "Pawift: Format Document"
       }
     ],
     "menus": {

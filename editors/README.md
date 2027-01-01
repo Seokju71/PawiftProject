@@ -14,15 +14,19 @@ code --install-extension editors/vscode/pawift-0.1.0.vsix
 (또는 VS Code 좌측 Extensions 패널 → `...` → **Install from VSIX...** 선택)
 
 ### 제공 기능
-- `.sw` 구문 강조 (`@realtime`/`@cold`/`@pas { ... }` 포함), 괄호 자동 닫기, 주석 토글, 코드 스니펫 (`main`, `rtfunc`, `struct`, `matchres`, `pas`)
+- `.sw` 구문 강조 (`@realtime`/`@cold`/`@pas { ... }`/`@opaque`/`@shared` 등), 괄호 자동 닫기, 주석 토글, 코드 스니펫 (`main`, `rtfunc`, `struct`, `matchres`, `pas`, `opaque`, `assert`)
+- **LSP 통합** (`pawift lsp` 자동 실행): 저장/편집 시 실제 멀티유닛 타입체커 기반 진단, hover(문서·시그니처), 자동완성, go-to-definition(교차 유닛 포함), 문서 개요(document symbol), 문서 포맷팅
 - 에디터 우측 상단 **실행 버튼(`▶`)** 및 단축키 **`Ctrl+Alt+N`** (macOS: `Cmd+Alt+N`)으로 현재 파일 즉시 실행 (`pawift run`)
-- 명령 팔레트 / 우클릭 메뉴: `Pawift: Run Current File`, `Build Current File (Debug/Release)`, `Check Current File`
+- 명령 팔레트 / 우클릭 메뉴: `Pawift: Run Current File`, `Build Current File (Debug/Release)`, `Check Current File`, `Format Document`, `Restart Language Server`
 - `pawift.executablePath` 설정으로 컴파일러 경로 커스터마이징 가능 (기본값: `pawift`)
+- `pawift.lsp.enable` 설정으로 LSP 활성/비활성화 (기본값: `true`). 서버 로그는 Output 패널의 `Pawift Language Server` 채널에 표시됩니다.
 
 ### VSIX 재패키징
 ```bash
-python3 editors/vscode/build-vsix.py
+make vsix
+# 또는: python3 editors/vscode/build-vsix.py
 ```
+`make vsix`는 TextMate 번들 문법도 함께 갱신합니다.
 
 ---
 

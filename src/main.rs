@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+mod lsp;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ fn main() {
         "run" => cmd_run(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "test" => cmd_test(&args[1..]),
+        "lsp" => cmd_lsp(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "clean" => cmd_clean(&args[1..]),
         "install" => cmd_install(&args[1..]),
@@ -65,6 +68,7 @@ COMMANDS:
     run [file.sw] [-- args...]              Build and execute binary
     check [file.sw] [-I <dir>]              Typecheck and verify @realtime effects only
     test [file.sw]                          Build and run test file(s) with RealtimeGuard
+    lsp [-I <dir>]                          Run Language Server Protocol server on stdio
     fmt [--check] [path]                    Format .sw source file(s)
     clean [--all]                           Remove build artifacts (.pawift/)
     install [--prefix <dir>] [--no-symlink] Install pawift, runtime/, and lib/ (default: ~/.pawift)
@@ -492,6 +496,30 @@ fn cmd_test(args: &[String]) {
     }
 }
 
+fn cmd_lsp(args: &[String]) -> ! {
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-I" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: missing argument for -I");
+                    process::exit(2);
+                }
+                include_dirs.push(PathBuf::from(&args[i]));
+            }
+            other => {
+                eprintln!("error: unknown option '{other}' for lsp");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let include_dirs = effective_include_dirs(&include_dirs);
+    process::exit(lsp::run(include_dirs));
+}
+
 fn cmd_fmt(args: &[String]) {
     let mut check_only = false;
     let mut targets: Vec<PathBuf> = Vec::new();
@@ -520,11 +548,7 @@ fn cmd_fmt(args: &[String]) {
         let Ok(orig) = fs::read_to_string(&f) else {
             continue;
         };
-        let mut formatted = String::new();
-        for line in orig.replace("\r\n", "\n").lines() {
-            formatted.push_str(line.trim_end());
-            formatted.push('\n');
-        }
+        let formatted = pawift::fmt::format_source(&orig);
         if formatted != orig {
             if check_only {
                 eprintln!("needs formatting: {}", f.display());

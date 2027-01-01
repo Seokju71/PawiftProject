@@ -42,7 +42,8 @@ cargo build --release
 | `pawift build [file.sw] [--debug\|--release\|--guard\|--emit-pas\|-I <dir>\|-o <path>\|-v]` | 네이티브 바이너리 빌드(`--emit-pas`는 `.pas`만 생성, `--guard`는 릴리스에서도 `-dS2P_RT_GUARD` 유지) |
 | `pawift check [file.sw] [-I <dir>]` | 타입 검사 및 `@realtime` effect 검사만 수행 |
 | `pawift test [file.sw]` | `.sw` 테스트 파일들을 `RealtimeGuard`와 함께 실행 |
-| `pawift fmt [--check] [path]` | 소스 포매팅 |
+| `pawift fmt [--check] [path]` | 소스 포매팅(2-space 들여쓰기, CRLF/trailing 공백 정리, 멀티라인 문자열·`@pas` 블록 원문 보존) |
+| `pawift lsp [-I <dir>]` | stdio JSON-RPC Language Server(진단, hover, completion, definition, documentSymbol, formatting) |
 | `pawift clean [--all]` | `.pawift/` 빌드 산출물 삭제 |
 | `pawift install [--prefix <dir>] [--no-symlink]` | 컴파일러·런타임·표준 라이브러리 설치 |
 | `pawift version` / `pawift help` | 버전 / 도움말 |
@@ -92,7 +93,7 @@ func main() -> i32 {
 make build      # cargo build → target/debug/pawift
 make release    # cargo build --release → target/release/pawift
 make install    # 릴리스 빌드 후 ~/.pawift 설치 (PREFIX=<dir> 가능)
-make test       # cargo test (전체 Rust + FPC 테스트, 158개 스냅샷)
+make test       # cargo test (전체 Rust + FPC 테스트)
 make examples   # examples/ 샘플 전체 실행
 make vsix       # VS Code .vsix와 TextMate 문법 재빌드
 make clean      # cargo clean 및 .pawift 산출물 삭제

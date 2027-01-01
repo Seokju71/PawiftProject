@@ -179,6 +179,45 @@ pub fn compile_project(
     compile_with_loader(&root_name, &mut loader, emit_code)
 }
 
+/// Like `compile_project`, but open/saved editor buffers can override unit
+/// sources by unit name (used by the LSP server for unsaved changes).
+pub fn compile_project_with_overrides(
+    root_path: &Path,
+    include_dirs: &[PathBuf],
+    overrides: &HashMap<String, String>,
+    emit_code: bool,
+) -> ProjectOutput {
+    let root_dir = root_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let root_name = root_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+
+    let mut search_dirs = vec![root_dir];
+    search_dirs.extend_from_slice(include_dirs);
+
+    let mut loader = |unit: &str| -> Option<String> {
+        if let Some(text) = overrides.get(unit) {
+            return Some(text.clone());
+        }
+        if unit == root_name {
+            return fs::read_to_string(root_path).ok();
+        }
+        for dir in &search_dirs {
+            let p = dir.join(format!("{unit}.sw"));
+            if p.exists() {
+                return fs::read_to_string(&p).ok();
+            }
+        }
+        None
+    };
+    compile_with_loader(&root_name, &mut loader, emit_code)
+}
+
 pub fn compile_units_in_memory(
     root_name: &str,
     sources: &HashMap<String, String>,

@@ -11,16 +11,6 @@
     ],
     "description": "Create a Pawift entry module with main()"
   },
-  "Realtime Function": {
-    "prefix": "rtfunc",
-    "body": [
-      "@realtime",
-      "func ${1:process}(${2:buf: inout Span<f32>}) -> ${3:f32} {",
-      "  $0",
-      "}"
-    ],
-    "description": "Create a @realtime function"
-  },
   "Struct Definition": {
     "prefix": "struct",
     "body": [
@@ -53,5 +43,40 @@
       "}"
     ],
     "description": "Inline Pascal escape hatch (@pas { ... })"
+  },
+  "Validated Opaque Struct": {
+    "prefix": "opaque",
+    "body": [
+      "@pub",
+      "@opaque",
+      "struct ${1:Name} {",
+      "  value: ${2:i32};",
+      "",
+      "  @pub",
+      "  @realtime",
+      "  @inline",
+      "  func raw() -> ${2:i32} {",
+      "    return value;",
+      "  }",
+      "}"
+    ],
+    "description": "Create an @opaque validated domain type"
+  },
+  "Test Assertion": {
+    "prefix": "assert",
+    "body": [
+      "test.assert_eq_i32(${1:actual}, ${2:expected});"
+    ],
+    "description": "Fail-fast test assertion (requires import test;)"
+  },
+  "Realtime Guarded Function": {
+    "prefix": "rtfunc",
+    "body": [
+      "@realtime",
+      "func ${1:process}(${2:buf: inout Span<f32>}) -> ${3:f32} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Create a @realtime function"
   }
 }

@@ -2,18 +2,43 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Pawift",
   "scopeName": "source.pawift",
-  "fileTypes": ["sw"],
+  "fileTypes": [
+    "sw"
+  ],
   "patterns": [
-    { "include": "#comments" },
-    { "include": "#pas-block" },
-    { "include": "#attributes" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#keywords" },
-    { "include": "#types" },
-    { "include": "#builtins" },
-    { "include": "#functions" },
-    { "include": "#operators" }
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#pas-block"
+    },
+    {
+      "include": "#attributes"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#modules"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#operators"
+    }
   ],
   "repository": {
     "comments": {
@@ -27,7 +52,9 @@
           "begin": "/\\*",
           "end": "\\*/",
           "patterns": [
-            { "include": "#comments" }
+            {
+              "include": "#comments"
+            }
           ]
         }
       ]
@@ -36,12 +63,18 @@
       "name": "meta.embedded.block.pascal.pawift",
       "begin": "(@pas)\\s*(\\{)",
       "beginCaptures": {
-        "1": { "name": "storage.modifier.attribute.pawift" },
-        "2": { "name": "punctuation.section.block.begin.pawift" }
+        "1": {
+          "name": "storage.modifier.attribute.pawift"
+        },
+        "2": {
+          "name": "punctuation.section.block.begin.pawift"
+        }
       },
       "end": "(\\})",
       "endCaptures": {
-        "1": { "name": "punctuation.section.block.end.pawift" }
+        "1": {
+          "name": "punctuation.section.block.end.pawift"
+        }
       },
       "patterns": [
         {
@@ -62,7 +95,7 @@
       "patterns": [
         {
           "name": "storage.modifier.attribute.pawift",
-          "match": "@(realtime|cold|pub|inline|align|extern|export|pas|pas_uses)\\b"
+          "match": "@(realtime|cold|pub|inline|align|extern|export|effect|pas_uses|pas_effect|pas|thread_local|shared|send|sync|opaque)\\b"
         }
       ]
     },
@@ -103,11 +136,21 @@
             {
               "name": "meta.embedded.line.pawift",
               "begin": "\\\\\\(",
-              "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.pawift" } },
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.embedded.begin.pawift"
+                }
+              },
               "end": "\\)",
-              "endCaptures": { "0": { "name": "punctuation.section.embedded.end.pawift" } },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.embedded.end.pawift"
+                }
+              },
               "patterns": [
-                { "include": "$self" }
+                {
+                  "include": "$self"
+                }
               ]
             },
             {
@@ -174,7 +217,7 @@
         },
         {
           "name": "support.type.builtin.pawift",
-          "match": "\\b(Span|Result|Ptr|MutPtr|Arena|Numeric|Float|Int)\\b"
+          "match": "\\b(Span|Result|Ptr|MutPtr|Arena|Numeric|Integer|SignedInt|UnsignedInt|Float|Send|Sync)\\b"
         },
         {
           "name": "entity.name.type.pawift",
@@ -186,7 +229,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.pawift",
-          "match": "\\b(some|ok|err|min|max|clamp|fma|bitcast|copy|null_ptr|span_from_raw|enable_ftz_daz|print|println)\\b"
+          "match": "\\b(some|none|ok|err|min|max|clamp|fma|bitcast|copy|null_ptr|span_from_raw|enable_ftz_daz|thread_id|rt_trap|idiv|print|println)\\b"
         }
       ]
     },
@@ -195,14 +238,20 @@
         {
           "match": "\\b(func)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
           "captures": {
-            "1": { "name": "keyword.other.declaration.pawift" },
-            "2": { "name": "entity.name.function.pawift" }
+            "1": {
+              "name": "keyword.other.declaration.pawift"
+            },
+            "2": {
+              "name": "entity.name.function.pawift"
+            }
           }
         },
         {
           "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=(<[^>]*>)?\\s*\\()",
           "captures": {
-            "1": { "name": "entity.name.function.call.pawift" }
+            "1": {
+              "name": "entity.name.function.call.pawift"
+            }
           }
         }
       ]
@@ -212,6 +261,14 @@
         {
           "name": "keyword.operator.pawift",
           "match": "(\\.\\.<|\\.\\.\\.|=>|->|\\?\\?|==|!=|<=|>=|&&|\\|\\||<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[+\\-*/%&|^~!<>?=])"
+        }
+      ]
+    },
+    "modules": {
+      "patterns": [
+        {
+          "name": "support.module.pawift",
+          "match": "\\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str)\\b"
         }
       ]
     }

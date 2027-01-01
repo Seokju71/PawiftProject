@@ -46,6 +46,10 @@
 		</dict>
 		<dict>
 			<key>include</key>
+			<string>#modules</string>
+		</dict>
+		<dict>
+			<key>include</key>
 			<string>#functions</string>
 		</dict>
 		<dict>
@@ -141,7 +145,7 @@
 					<key>name</key>
 					<string>storage.modifier.attribute.pawift</string>
 					<key>match</key>
-					<string>@(realtime|cold|pub|inline|align|extern|export|pas|pas_uses)\b</string>
+					<string>@(realtime|cold|pub|inline|align|extern|export|effect|pas_uses|pas_effect|pas|thread_local|shared|send|sync|opaque)\b</string>
 				</dict>
 			</array>
 		</dict>
@@ -327,7 +331,7 @@
 					<key>name</key>
 					<string>support.type.builtin.pawift</string>
 					<key>match</key>
-					<string>\b(Span|Result|Ptr|MutPtr|Arena|Numeric|Float|Int)\b</string>
+					<string>\b(Span|Result|Ptr|MutPtr|Arena|Numeric|Integer|SignedInt|UnsignedInt|Float|Send|Sync)\b</string>
 				</dict>
 				<dict>
 					<key>name</key>
@@ -345,7 +349,7 @@
 					<key>name</key>
 					<string>support.function.builtin.pawift</string>
 					<key>match</key>
-					<string>\b(some|ok|err|min|max|clamp|fma|bitcast|copy|null_ptr|span_from_raw|enable_ftz_daz|print|println)\b</string>
+					<string>\b(some|none|ok|err|min|max|clamp|fma|bitcast|copy|null_ptr|span_from_raw|enable_ftz_daz|thread_id|rt_trap|idiv|print|println)\b</string>
 				</dict>
 			</array>
 		</dict>
@@ -393,6 +397,18 @@
 					<string>keyword.operator.pawift</string>
 					<key>match</key>
 					<string>(\.\.&lt;|\.\.\.|=&gt;|-&gt;|\?\?|==|!=|&lt;=|&gt;=|&amp;&amp;|\|\||&lt;&lt;=|&gt;&gt;=|&lt;&lt;|&gt;&gt;|\+=|-=|\*=|/=|%=|&amp;=|\|=|\^=|[+\-*/%&amp;|^~!&lt;&gt;?=])</string>
+				</dict>
+			</array>
+		</dict>
+		<key>modules</key>
+		<dict>
+			<key>patterns</key>
+			<array>
+				<dict>
+					<key>name</key>
+					<string>support.module.pawift</string>
+					<key>match</key>
+					<string>\b(fs|math|params|rand|str|sync|test|time|vec|map|fixed_map|fixed_str)\b</string>
 				</dict>
 			</array>
 		</dict>
