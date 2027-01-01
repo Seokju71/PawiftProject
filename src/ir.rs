@@ -66,6 +66,13 @@ pub enum CallTarget {
     ArenaReset,
     ArenaClaim,
     ArenaRemaining,
+    HeapAlloc {
+        elem: Type,
+    },
+    HeapFree {
+        elem: Type,
+    },
+    HeapCheckAccess,
     PtrRead,
     PtrWrite,
     PtrAdd,
@@ -487,6 +494,7 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub is_generic: bool,
     pub is_repr_c: bool,
+    pub is_opaque: bool,
     pub span: Span,
 }
 

@@ -27,11 +27,17 @@ pub const NAMES: &[&str] = &[
     "rt_atomic_store_i32",
     "rt_atomic_add_i32",
     "rt_atomic_cas_i32",
+    "rt_atomic_load_ptr_i32",
+    "rt_atomic_add_ptr_i32",
     "rt_monotonic_ms",
     "rt_monotonic_us",
     "rt_sleep_ms",
     "rt_fs_read_text",
     "rt_fs_write_text",
+    "rt_heap_live_blocks",
+    "rt_heap_live_bytes",
+    "rt_heap_total_allocs",
+    "rt_heap_total_frees",
 ];
 
 pub fn is_known(name: &str) -> bool {

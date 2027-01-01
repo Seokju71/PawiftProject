@@ -11,7 +11,7 @@
 | `E0101` / `E0103` | 파싱 에러(예상치 않은 토큰) / 세미콜론 누락 |
 | `E0107`–`E0110` | 댕글링 속성 / 잘못된 패턴 / 타입 기대 / 파싱 에러 100개 초과 |
 | `E0201`–`E0204` | 잘못된 문자 / 잘못된 수치 리터럴 / 미종료 문자열·주석 / 정수 리터럴 범위 초과 |
-| `E0301` | `@realtime` effect 위반(`Alloc`, `StringOp`, `Exception`, `Io`, 비-`@realtime` 호출 / `dyn I` / `func` 포인터 / `defer`) |
+| `E0301` | `@realtime` effect 위반(`Alloc`, `StringOp`, `Exception`, `Io`, `Blocking`, `Syscall`, `Lock`, 비-`@realtime` 호출 / `dyn I` / `func` 포인터 / `defer`) |
 | `E0401` | 정의되지 않은 식별자·타입·메서드·필드·열거형 케이스 |
 | `E0403` | 타입 불일치, 인자 개수 불일치, 정수 `/`, 잘못된 `@align` 또는 포맷 지정자, 정수 오버플로, `?` 반환 타입 불일치·잘못된 위치 |
 | `E0404` / `E0405` | 64B 초과 암묵 복사 또는 `[T]` 앨리어싱(대입/반환 vs 값 전달 인자) |
@@ -33,10 +33,10 @@
 | `E0427` | 불변 수령자에 대한 `mutating` 메서드/연산(`let` 구조체, `Ptr<T>.write`, `Arena`, `[T]`) |
 | `E0428` | 비-`mutating` 메서드 안에서 구조체 필드 변이 |
 | `E0429` | 잘못된 `&` 사용(`inout`/`copy`/`as dyn`에서 `&` 누락, 또는 비가변/rvalue에 `&`) |
-| `E0432` | 빈 구조체 불허 |
+| `E0432` | 빈 구조체 불허(`@opaque` 예외) |
 | `E0433`–`E0435` | `@extern`/`@export`에 `@effect(...)` 누락/불량 / 제네릭 `@export` / 본문 불일치 |
 | `E0436` | `fn(...)` 안에서 바깥 변수 캡처 |
-| `E0437` | `unsafe` 밖에서 `Ptr`/`MutPtr`의 `read`/`write`/`add` 또는 `span_from_raw` 사용 |
+| `E0437` | `unsafe` 밖에서 `Ptr`/`MutPtr`의 `read`/`write`/`add`, `span_from_raw`, `heap_free`, `heap_check_access` 사용 |
 | `E0440`–`E0444` | 다중 유닛: 순환(`E0440`), 비루트 `main`(`E0441`), 비공개 접근 및 `@opaque` struct 필드/생성자 접근(`E0442`), import 누락/파일 stem 불일치(`E0443`), 전역 `@pub` 충돌(`E0444`) |
 | `E0445` | 파생 `Span`/`c_str` 포인터가 live인 동안 백킹 스토어 변이(`[T].push/resize/clear`, `String` 재대입, `Arena.reset()`, `&` `inout` 전달). 마지막 사용까지(루프 전달 사용 포함) 검사하며, 호출자의 전역 백킹 borrow가 live인 동안 피호출자가 그 전역을 전이적으로 변이하는 호출도 포함 |
 | `E0446` | 한 호출의 앨리어싱 인자: 같은/겹치는 위치를 두 `inout`에 전달, `const` + `inout`, `mutating` 메서드 수령자 + `inout` 인자(필드 경로 비교, 인덱스는 와일드카드) |
@@ -47,7 +47,7 @@
 | `E0452` | const 제네릭 오용: 비양수/비리터럴 const 인수, const 인수 누락, 명시적 인수 종류 불일치 |
 | `E0453` | 전역 접근 소유권 위반: `@realtime`에서 `@thread_local`/`@shared` 주석 없는 가변 전역 쓰기, `@shared` 스칼라/비마커 타입 전역 직접 읽기·쓰기, `@shared`와 `@thread_local` 동시 지정 |
 | `E0454` | `@shared` 전역의 타입이 `Sync`가 아님(`String`/`[T]`/`Span`/`Ptr`/`Arena`/`dyn I`/미마커 struct 등) |
-| `E0455` | C ABI/레이아웃 계약 위반: `@repr(C)` 형식·제네릭·비호환 필드, `@extern`/`@export` 시그니처의 비-C-ABI 타입 |
+| `E0455` | C ABI/레이아웃 계약 위반: `@repr(C)` 형식·제네릭·비호환 필드, 빈 `@opaque @repr(C)`, `@extern`/`@export` 시그니처의 비-C-ABI 타입 |
 | `W0451` | 일반 함수의 `@pas` 블록 내 전역 쓰기(경고; borrow 분석에는 기록됨) |
 | `W0430` / `W0431` | 비-void 반환값 버림 / 도달 불가능한 `match` 암 |
 
@@ -66,7 +66,7 @@
 - **`E0449` (평가 순서 의존)**: 한 식 안에 서로 독립적인 부수효과 호출이 둘 이상 있다(예: `get() + get()`, `add2(get(), get())`). 평가 순서는 명세되지 않으므로 별도 문장으로 분리한다. `f(g(x))` 같은 단일 체인과 순수 빌트인(`clamp`, `idiv` 등)은 허용된다.
 - **`E0450` (`@pas` 계약 위반)**: `@realtime` 함수 안의 `@pas` 블록에 할당(`GetMem` 등)·블로킹(`Sleep`/락)·I/O(`WriteLn`) 토큰이 들어 있거나 `@pas` 블록이 전역 변수를 쓰거나, `@pas_effect` 선언이 틀렸다(모르는 효과 이름, `@realtime` 함수에 금지 효과 선언).
 - **`E0453` (전역 소유권 주석)**: `@realtime` 함수에서 전역 변수를 직접 쓰거나 읽었다. 단일 스레드 상태 전역은 `@thread_local`, 여러 스레드가 공유하는 전역은 `@shared`를 붙인다. `@shared` 스칼라·비마커 타입 전역은 `@realtime`에서 직접 읽고 쓸 수 없고 `&g`를 `atomic_*` 헬퍼에 넘겨 접근한다. `@sync` 마커 struct는 내부 동기화를 전제로 직접 메서드 호출·접근이 허용된다.
-- **`E0455` (C ABI/레이아웃)**: `@repr(C)`은 `@repr(C)` 형식으로만 쓰고 비제네릭 구조체 필드는 스칼라·`Ptr`/`MutPtr`·`@repr(C)` 구조체·그 고정 배열만 허용한다. `@extern`/`@export` 시그니처에는 스칼라, `Ptr`/`MutPtr`, `@repr(C)` 구조체만 쓴다.
+- **`E0455` (C ABI/레이아웃)**: `@repr(C)`은 `@repr(C)` 형식으로만 쓰고 비제네릭 구조체 필드는 스칼라·`Ptr`/`MutPtr`·`@repr(C)` 구조체·그 고정 배열만 허용한다. 빈 `@opaque @repr(C)` 선언도 거부하며, `@extern`/`@export` 시그니처에는 스칼라, `Ptr`/`MutPtr`, `@repr(C)` 구조체만 쓴다.
 - **`E0454` (`@shared` 타입이 `Sync` 아님)**: `@shared` 전역의 타입이 `Sync`가 아니다. 스칼라/`@sync` struct를 쓰거나, 동기화가 내장된 `@sync`·`@send` 마커 struct(예: `sync.MpscRingBufferF32`)를 사용한다. `String`은 `Send` 전용이며 `[T]` 동적 배열·`Span`·`Ptr`·`Arena`·`dyn I`는 `Sync`가 아니다.
 - **`E0419` (제네릭 제약 위반)**: 타입 인수가 `Numeric`/`Send`/`Sync`/사용자 interface 제약을 만족하지 않는다. 예: `share_it::<String>(...)`는 `Sync` 위반, `send_it::<Span<u8>>(...)`는 `Send` 위반.
 - **`W0451` (`@pas` 전역 쓰기)**: 일반 함수의 `@pas` 블록이 전역 변수를 썼다. 경고이며, 해당 변이는 교차 함수 borrow 분석에 기록된다. `@realtime` 함수의 `@pas` 전역 쓰기는 `E0450`으로 거부된다.

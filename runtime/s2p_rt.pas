@@ -8,6 +8,10 @@ interface
 var
   rt_depth: LongInt = 0;
   rt_alloc_count: Int64 = 0;
+  rt_heap_blocks_live: Int64 = 0;
+  rt_heap_bytes_live: Int64 = 0;
+  rt_heap_allocs_total: Int64 = 0;
+  rt_heap_frees_total: Int64 = 0;
 
 type
   Pi8 = ^ShortInt;
@@ -22,6 +26,7 @@ type
   Pf64 = ^Double;
   Pbool = ^Boolean;
   PString = ^AnsiString;
+  PPtrInt = ^PtrInt;
 
   TSpan_i8 = record Ptr: Pi8; Len: LongInt; end;
   TSpan_i16 = record Ptr: Pi16; Len: LongInt; end;
@@ -95,6 +100,16 @@ function rt_atomic_load_i32(var target: LongInt): LongInt;
 procedure rt_atomic_store_i32(var target: LongInt; val: LongInt);
 function rt_atomic_add_i32(var target: LongInt; delta: LongInt): LongInt;
 function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
+function rt_atomic_load_ptr_i32(p: Pointer): LongInt;
+function rt_atomic_add_ptr_i32(p: Pointer; delta: LongInt): LongInt;
+function rt_heap_alloc(bytes: PtrInt): Pointer;
+procedure rt_heap_check_free(p: Pointer);
+procedure rt_heap_free(p: Pointer);
+procedure rt_heap_check_access(p: Pointer);
+function rt_heap_live_blocks: Int64;
+function rt_heap_live_bytes: Int64;
+function rt_heap_total_allocs: Int64;
+function rt_heap_total_frees: Int64;
 function rt_monotonic_ms: QWord;
 function rt_monotonic_us: QWord;
 procedure rt_sleep_ms(ms: LongWord);
@@ -152,6 +167,162 @@ end;
 function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
 begin
   Result := System.InterlockedCompareExchange(target, desired, expected) = expected;
+end;
+
+function rt_atomic_load_ptr_i32(p: Pointer): LongInt;
+begin
+  System.ReadBarrier;
+  Result := System.InterlockedExchangeAdd(Pi32(p)^, 0);
+end;
+
+function rt_atomic_add_ptr_i32(p: Pointer; delta: LongInt): LongInt;
+begin
+  Result := System.InterlockedExchangeAdd(Pi32(p)^, delta);
+end;
+
+const
+  RT_HEAP_HDR = 16;
+
+{$ifdef S2P_RT_GUARD}
+type
+  TS2pHeapEntry = record
+    Ptr: Pointer;
+    Size: PtrInt;
+    State: Byte;
+  end;
+
+var
+  rt_heap_entries: array of TS2pHeapEntry;
+  rt_heap_entry_len: PtrInt = 0;
+  rt_heap_entry_cap: PtrInt = 0;
+
+procedure rt_heap_entries_ensure;
+begin
+  if rt_heap_entry_len >= rt_heap_entry_cap then begin
+    if rt_heap_entry_cap = 0 then rt_heap_entry_cap := 64
+    else rt_heap_entry_cap := rt_heap_entry_cap * 2;
+    SetLength(rt_heap_entries, rt_heap_entry_cap);
+  end;
+end;
+
+function rt_heap_find(p: Pointer): PtrInt;
+var
+  i: PtrInt;
+begin
+  Result := -1;
+  for i := rt_heap_entry_len - 1 downto 0 do
+    if rt_heap_entries[i].Ptr = p then Exit(i);
+end;
+
+procedure rt_heap_track(p: Pointer; bytes: PtrInt);
+var
+  i: PtrInt;
+begin
+  i := rt_heap_find(p);
+  if i >= 0 then begin
+    rt_heap_entries[i].Size := bytes;
+    rt_heap_entries[i].State := 0;
+    Exit;
+  end;
+  rt_heap_entries_ensure;
+  i := rt_heap_entry_len;
+  Inc(rt_heap_entry_len);
+  rt_heap_entries[i].Ptr := p;
+  rt_heap_entries[i].Size := bytes;
+  rt_heap_entries[i].State := 0;
+end;
+{$endif}
+
+function rt_heap_alloc(bytes: PtrInt): Pointer;
+var
+  raw: Pointer;
+begin
+  if bytes <= 0 then bytes := 1;
+  GetMem(raw, bytes + RT_HEAP_HDR);
+  if raw = nil then Exit(nil);
+  FillChar(PByte(raw)^, bytes + RT_HEAP_HDR, 0);
+  PPtrInt(PByte(raw))^ := bytes;
+  Result := Pointer(PByte(raw) + RT_HEAP_HDR);
+  Inc(rt_heap_blocks_live);
+  Inc(rt_heap_bytes_live, bytes);
+  Inc(rt_heap_allocs_total);
+  {$ifdef S2P_RT_GUARD}
+  rt_heap_track(Result, bytes);
+  {$endif}
+end;
+
+procedure rt_heap_check_free(p: Pointer);
+{$ifdef S2P_RT_GUARD}
+var
+  idx: PtrInt;
+{$endif}
+begin
+  if p = nil then Exit;
+  {$ifdef S2P_RT_GUARD}
+  idx := rt_heap_find(p);
+  if idx < 0 then rt_trap;
+  if rt_heap_entries[idx].State <> 0 then rt_trap;
+  {$endif}
+end;
+
+procedure rt_heap_free(p: Pointer);
+var
+  sz: PtrInt;
+  {$ifdef S2P_RT_GUARD}
+  idx: PtrInt;
+  {$endif}
+begin
+  if p = nil then Exit;
+  {$ifdef S2P_RT_GUARD}
+  idx := rt_heap_find(p);
+  if idx < 0 then rt_trap;
+  if rt_heap_entries[idx].State <> 0 then rt_trap;
+  sz := rt_heap_entries[idx].Size;
+  FillChar(PByte(p)^, sz, $DD);
+  rt_heap_entries[idx].State := 1;
+  {$else}
+  sz := PPtrInt(PByte(p) - RT_HEAP_HDR)^;
+  {$endif}
+  if rt_heap_blocks_live > 0 then Dec(rt_heap_blocks_live);
+  if rt_heap_bytes_live >= sz then Dec(rt_heap_bytes_live, sz)
+  else rt_heap_bytes_live := 0;
+  Inc(rt_heap_frees_total);
+  FreeMem(PByte(p) - RT_HEAP_HDR);
+end;
+
+procedure rt_heap_check_access(p: Pointer);
+{$ifdef S2P_RT_GUARD}
+var
+  idx: PtrInt;
+{$endif}
+begin
+  {$ifdef S2P_RT_GUARD}
+  if p = nil then rt_trap;
+  idx := rt_heap_find(p);
+  if idx >= 0 then begin
+    if rt_heap_entries[idx].State <> 0 then rt_trap;
+  end;
+  {$endif}
+end;
+
+function rt_heap_live_blocks: Int64; inline;
+begin
+  Result := rt_heap_blocks_live;
+end;
+
+function rt_heap_live_bytes: Int64; inline;
+begin
+  Result := rt_heap_bytes_live;
+end;
+
+function rt_heap_total_allocs: Int64; inline;
+begin
+  Result := rt_heap_allocs_total;
+end;
+
+function rt_heap_total_frees: Int64; inline;
+begin
+  Result := rt_heap_frees_total;
 end;
 
 function rt_monotonic_ms: QWord;

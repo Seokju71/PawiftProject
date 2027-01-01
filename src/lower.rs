@@ -579,6 +579,7 @@ pub fn lower(
                     is_pub: checked.pub_names.contains(&s.name),
                     is_generic,
                     is_repr_c: sdef.map(|d| d.is_repr_c).unwrap_or(false),
+                    is_opaque: sdef.map(|d| d.is_opaque).unwrap_or(false),
                     span: s.span,
                 }));
             }

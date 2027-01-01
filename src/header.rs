@@ -91,6 +91,16 @@ pub fn emit_c_header_body(unit: &Unit, interner: &Interner) -> String {
         }
     }
 
+    for decl in &unit.decls {
+        if let Decl::Struct(s) = decl {
+            if s.is_opaque && !s.is_generic {
+                let cname = struct_c_name(s.name, interner);
+                let _ = writeln!(out, "typedef struct {cname} {cname};");
+                saw_any = true;
+            }
+        }
+    }
+
     for exp in &unit.exports {
         let Some(f) = unit.decls.iter().find_map(|d| match d {
             Decl::Func(f) if f.func_id == Some(exp.func_id) => Some(f),

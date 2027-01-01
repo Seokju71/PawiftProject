@@ -1362,7 +1362,7 @@ const KEYWORDS: &[&str] = &[
 const ATTRIBUTES: &[&str] = &[
     "@realtime", "@cold", "@pub", "@inline", "@opaque", "@send", "@sync", "@shared",
     "@thread_local", "@align", "@extern", "@export", "@effect", "@pas", "@pas_uses",
-    "@pas_effect",
+    "@pas_effect", "@intrinsic", "@cfg",
 ];
 
 const TYPES: &[&str] = &[
@@ -1374,19 +1374,20 @@ const TYPES: &[&str] = &[
 const BUILTINS: &[&str] = &[
     "some", "ok", "err", "min", "max", "clamp", "fma", "bitcast", "copy", "null_ptr",
     "span_from_raw", "enable_ftz_daz", "thread_id", "rt_trap", "idiv", "print", "println",
+    "heap_alloc", "heap_free", "heap_check_access",
 ];
 
 const MODULES: &[&str] = &[
     "fs", "math", "params", "rand", "str", "sync", "test", "time", "vec", "map", "fixed_map",
-    "fixed_str",
+    "fixed_str", "heap",
 ];
 
 fn builtin_hover(word: &str) -> Option<&'static str> {
     match word {
-        "@realtime" => Some("**@realtime** — Zero-allocation / zero-exception static boundary. Forbids `Alloc`, `StringOp`, `Exception`, `Io`, non-realtime calls, `dyn I` calls, and function pointers (`E0301`)."),
+        "@realtime" => Some("**@realtime** — Zero-allocation / zero-exception static boundary. Forbids `Alloc`, `StringOp`, `Exception`, `Io`, `Blocking`, `Syscall`, `Lock`, non-realtime calls, `dyn I` calls, and function pointers (`E0301`)."),
         "@cold" => Some("**@cold** — Documentation marker for non-realtime code; effects are still inferred and checked normally."),
         "@pub" => Some("**@pub** — Export a top-level item (or method) across units."),
-        "@opaque" => Some("**@opaque** — Struct fields and struct-literal construction are private to the defining unit (`E0442`). Other units may name, pass, return, and call methods on the type."),
+        "@opaque" => Some("**@opaque** — Struct fields and struct-literal construction are private to the defining unit (`E0442`). Other units may name, pass, return, and call methods on the type. `@opaque struct Handle;` declares a bodyless FFI handle."),
         "@send" => Some("**@send** — Trust marker: the struct is safe to move across threads (`Send`)."),
         "@sync" => Some("**@sync** — Trust marker: the struct is safe to share across threads (`Sync`); `@shared` globals of this type are allowed."),
         "@shared" => Some("**@shared** — Shared global. Its type must be `Sync` (`E0454`); direct access from `@realtime` is restricted (`E0453`) unless it is a `@sync` struct."),
@@ -1395,7 +1396,9 @@ fn builtin_hover(word: &str) -> Option<&'static str> {
         "@pas_effect" => Some("**@pas_effect(...)** — Declare effects of a `@pas` block so `@realtime` callers are checked (`E0301`/`E0450`)."),
         "@extern" => Some("**@extern(name: ..., lib: ..., cc: cdecl)** — External C ABI declaration; requires `@effect(...)`."),
         "@export" => Some("**@export(name: ..., cc: cdecl)** — Export a C ABI symbol; requires `@effect(...)`."),
-        "@effect" => Some("**@effect(none | alloc | stringop | exception | io)** — FFI effect contract for `@extern`/`@export`."),
+        "@effect" => Some("**@effect(none | alloc | stringop | exception | io | blocking | syscall | lock)** — Effect contract for `@extern`/`@export`/`@intrinsic`."),
+        "@intrinsic" => Some("**@intrinsic(\"...\")** — Bodyless standard-library intrinsic declaration; requires `@effect(...)`."),
+        "@cfg" => Some("**@cfg(os/arch: \"...\")** — Conditionally include a top-level declaration for the target platform."),
         "@inline" => Some("**@inline** — Request inlining in the emitted Pascal."),
         "@align" => Some("**@align(16|32)** — Set struct/global alignment."),
         "@pas_uses" => Some("**@pas_uses(\"Unit\", ...)** — Inject Pascal `uses` entries; supports `cond:Unit`."),
@@ -1425,6 +1428,9 @@ fn builtin_hover(word: &str) -> Option<&'static str> {
         "clamp" | "min" | "max" => Some("**Numeric builtin** (`@realtime` safe)."),
         "fma" => Some("**fma(a, b, c)** — Fused multiply-add (requires AVX2 target)."),
         "span_from_raw" => Some("**span_from_raw(ptr, len)** — Build `Span<T>` from raw pointer + length (`unsafe`)."),
+        "heap_alloc" => Some("**heap_alloc<T>()** — Allocate zeroed heap storage as `MutPtr<T>` (`Alloc`; requires `unsafe` to dereference)."),
+        "heap_free" => Some("**heap_free<T>(p)** — Finalize managed fields and free heap storage allocated by `heap_alloc<T>` (`Alloc`; requires `unsafe`)."),
+        "heap_check_access" => Some("**heap_check_access<T>(p)** — Debug heap guard: trap on null/freed heap pointer (`unsafe`)."),
         "enable_ftz_daz" => Some("**enable_ftz_daz()** — Enable x86_64 FTZ/DAZ via MXCSR; no-op elsewhere."),
         _ => None,
     }

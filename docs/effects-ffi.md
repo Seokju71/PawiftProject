@@ -8,7 +8,7 @@
 
 | 속성 | 대상 | 정확한 문법과 의미 |
 | :--- | :--- | :--- |
-| `@realtime` | `func`, 메서드, 인터페이스 시그니처, `func(...)` 타입 | 제로 할당 정적 보장(`Alloc`/`StringOp`/`Exception`/`Io`에 `E0301`) + 디버그 `RealtimeGuard` |
+| `@realtime` | `func`, 메서드, 인터페이스 시그니처, `func(...)` 타입 | 제로 할당 정적 보장(`Alloc`/`StringOp`/`Exception`/`Io`/`Blocking`/`Syscall`/`Lock`에 `E0301`) + 디버그 `RealtimeGuard` |
 | `@cold` | `func`, 메서드 | 비실시간 코드용 문서화 표식(미주석 함수와 같은 추론 effect 규칙) |
 | `@pub` | 최상위 `func`, `struct`, `enum`, `interface`, `const`, `typealias` | FPC 유닛 `interface` 섹션으로 export. (최상위 `var`는 대상 목록에 없음) |
 | `@inline` | `func`, 메서드 | FPC `inline;` 방출 |
@@ -16,14 +16,16 @@
 | `@pas_uses("UnitA", "linux:Linux", ...);` | 최상위 독립 선언 | 무조건 또는 `{$ifdef cond}Unit, {$endif}`를 Pascal `uses`에 주입 |
 | `@extern(name: "...", lib: "...", cc: cdecl)` | 본문 없는 `func ...;` (본문 있으면 `E0435`) | C ABI 외부 선언. **별도 `@effect(...)` 필수**(`E0433`) |
 | `@export(name: "...", cc: cdecl)` | 비제네릭 본문 있는 `func` (`E0434`/`E0435`) | C ABI 심볼 export. **별도 `@effect(...)` 필수**(`E0433`) |
-| `@effect(none \| alloc \| stringop \| exception \| io)` | `@extern`/`@export` `func` | FFI effect 계약 선언(모르는 이름은 `E0433`). 거짓 주장은 **UB** |
+| `@effect(none \| alloc \| stringop \| exception \| io \| blocking \| syscall \| lock)` | `@extern`/`@export`/`@intrinsic` `func` | effect 계약 선언(모르는 이름은 `E0433`). `blocking`/`syscall`/`lock`도 `@realtime`에서 `E0301`로 차단됨. 거짓 주장은 **UB** |
+| `@intrinsic("...")` | 본문 없는 `func ...;` | 표준/런타임 내장 함수 선언. `@effect(...)` 필수이며 알려진 내장 이름만 허용(`E0435`) |
+| `@cfg(os: "...")` / `@cfg(target_os: "...")`, `@cfg(arch: "...")` | 최상위 선언 | 컴파일 대상 플랫폼에 맞지 않는 선언을 타입체커 전에 제거. 지원 키/값이 아니면 `E0456` |
 | `@thread_local` | 최상위 `var` | `@realtime`에서 직접 읽고 쓸 수 있는 단일 스레드 소유 전역임을 표시 |
 | `@shared` | 최상위 `var` | 여러 스레드가 공유하는 전역. 타입이 `Sync`여야 한다(`E0454`). 스칼라는 `@realtime`에서 직접 읽기·쓰기 금지(`E0453`)이며 `&g`를 `atomic_*` 헬퍼에 전달해 접근. `@sync` struct 타입은 내부 동기화를 신뢰해 직접 접근 허용 |
-| `@opaque` | `struct` | 필드 접근과 구조체 리터럴 생성을 정의 유닛으로 제한(`E0442`). 다른 유닛에서는 타입 이름·전달·반환·메서드 호출만 가능. 검증된 도메인 타입의 불변식을 생성자에 가두는 용도 |
+| `@opaque` | `struct` | 필드 접근과 구조체 리터럴 생성을 정의 유닛으로 제한(`E0442`). 다른 유닛에서는 타입 이름·전달·반환·메서드 호출만 가능. `@opaque struct Handle;`처럼 본문 없는 핸들 타입 선언을 허용하며 C 헤더에는 전방 선언(`typedef struct Handle Handle;`)이 방출된다. `@opaque @repr(C)` 빈 선언은 `E0455`. 검증된 도메인 타입의 불변식을 생성자에 가두는 용도 |
 | `@repr(C)` | 비제네릭 `struct` | C ABI 레코드 레이아웃(`{$packrecords C}`)과 C 호환 필드 타입을 선언. `@extern`/`@export` 시그니처의 구조체는 `@repr(C)`여야 함(`E0455`). 잘못된 형식·제네릭·비호환 필드는 `E0455` |
 | `@send` | `struct` | 구조체가 `Send` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Send`여야 함). 교차 스레드 전송 안전성에 대한 신뢰 마커이며 거짓 선언은 UB |
 | `@sync` | `struct` | 구조체가 `Sync` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Sync`여야 함). 내부 동기화로 `@shared` 전역 공유가 가능함을 나타내는 신뢰 마커이며 거짓 선언은 UB |
-| `@pas_effect(none \| alloc \| stringop \| exception \| io)` | `@pas`를 품은 `func`/메서드 | 함수의 `@pas` 블록 effect 계약 선언(모르는 이름은 `E0450`). 함수의 직접 effect에 합집합되어 `@realtime` 호출자가 `E0301`로 검사된다. `@realtime` 함수에 금지 effect를 선언하면 `E0450`. 거짓 주장은 **UB** |
+| `@pas_effect(none \| alloc \| stringop \| exception \| io \| blocking \| syscall \| lock)` | `@pas`를 품은 `func`/메서드 | 함수의 `@pas` 블록 effect 계약 선언(모르는 이름은 `E0450`). 함수의 직접 effect에 합집합되어 `@realtime` 호출자가 `E0301`로 검사된다. `@realtime` 함수에 금지 effect를 선언하면 `E0450`. 거짓 주장은 **UB** |
 
 ### 1.1 `@extern` 허용 예
 
@@ -111,6 +113,6 @@ func rawAdd(a: f32, b: f32) -> f32 {
 
 ## 4. `@realtime` 안전성과 effect 경계
 
-- `@realtime`은 `Alloc`, `StringOp`, `Exception`, `Io` effect와 비-`@realtime` 호출/`dyn I`/`func` 포인터/`defer` 예외 경로를 `E0301`으로 차단한다.
-- `EffectSet`이 추적하지 않는 effect(뮤텍스 락, syscall)는 `@realtime` `@pas`의 공통 토큰 정적 거부(`E0450`)와 `@pas_effect` 선언으로 다룬다. 전역 변이도 effect 추적 대상이 아니며, `@realtime` 함수에서 전역에 대입하면 경고 `W0451`만 방출한다.
+- `@realtime`은 `Alloc`, `StringOp`, `Exception`, `Io`, `Blocking`, `Syscall`, `Lock` effect와 비-`@realtime` 호출/`dyn I`/`func` 포인터/`defer` 예외 경로를 `E0301`으로 차단한다.
+- `blocking`/`syscall`/`lock`은 `@effect`·`@pas_effect`·`@intrinsic` 계약에 명시할 수 있으며, 호출 그래프의 `@realtime` 경계까지 전파된다. 표준 `sleep_ms`는 `blocking`, 파일 I/O는 `io, exception, alloc, blocking, syscall`로 선언된다. 전역 변이는 여전히 effect 추적 대상이 아니며, `@realtime` 함수에서 전역에 대입하면 경고 `W0451`만 방출한다.
 - 런타임 가드·트랩·동시성 보장과 미보장 목록은 [runtime-constraints.md](runtime-constraints.md)가 정본이다.

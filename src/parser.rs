@@ -702,6 +702,17 @@ impl Parser {
                 }
             }
         }
+        if self.eat(&TokenKind::Semi) {
+            return Ok(StructDecl {
+                attrs,
+                name,
+                generics,
+                ifaces,
+                fields: Vec::new(),
+                methods: Vec::new(),
+                span: lo.merge(self.prev_span()),
+            });
+        }
         self.expect(&TokenKind::LBrace, "{")?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();

@@ -18,13 +18,24 @@ impl EffectSet {
     pub const EXCEPTION: EffectSet = EffectSet(1 << 2);
     pub const IO: EffectSet = EffectSet(1 << 3);
     pub const VIRTUAL_CALL: EffectSet = EffectSet(1 << 4);
+    pub const BLOCKING: EffectSet = EffectSet(1 << 5);
+    pub const SYSCALL: EffectSet = EffectSet(1 << 6);
+    pub const LOCK: EffectSet = EffectSet(1 << 7);
 
     pub fn union(self, other: EffectSet) -> EffectSet {
         EffectSet(self.0 | other.0)
     }
 
     pub fn has_rt_forbidden(self) -> bool {
-        (self.0 & (Self::ALLOC.0 | Self::STRING_OP.0 | Self::EXCEPTION.0 | Self::IO.0)) != 0
+        (self.0
+            & (Self::ALLOC.0
+                | Self::STRING_OP.0
+                | Self::EXCEPTION.0
+                | Self::IO.0
+                | Self::BLOCKING.0
+                | Self::SYSCALL.0
+                | Self::LOCK.0))
+            != 0
     }
 }
 
@@ -762,10 +773,18 @@ impl<'a> TypeChecker<'a> {
                     if let Some(al) = self.parse_align_attr(&s.attrs) {
                         self.align_attrs.insert(s.name, al);
                     }
-                    if s.fields.is_empty() {
+                    let is_opaque = self.has_attr(&s.attrs, "opaque");
+                    if s.fields.is_empty() && !is_opaque {
                         self.error(
                             "E0432",
                             format!("empty struct '{}' is not allowed", self.interner.resolve(s.name)),
+                            s.span,
+                        );
+                    }
+                    if s.fields.is_empty() && is_opaque && self.has_attr(&s.attrs, "repr") {
+                        self.error(
+                            "E0455",
+                            "@opaque @repr(C) struct must not be empty",
                             s.span,
                         );
                     }
@@ -1508,7 +1527,7 @@ impl<'a> TypeChecker<'a> {
                 let span = self.fn_spans.get(&key).copied().unwrap_or_default();
                 self.error(
                     "E0301",
-                    "@realtime function uses forbidden effect (Alloc/StringOp)",
+                    "@realtime function uses forbidden effect (Alloc/StringOp/Blocking/Syscall/Lock)",
                     span,
                 );
             }
@@ -1927,6 +1946,9 @@ impl<'a> TypeChecker<'a> {
                     "stringop" => set = set.union(EffectSet::STRING_OP),
                     "exception" => set = set.union(EffectSet::EXCEPTION),
                     "io" => set = set.union(EffectSet::IO),
+                    "blocking" => set = set.union(EffectSet::BLOCKING),
+                    "syscall" => set = set.union(EffectSet::SYSCALL),
+                    "lock" => set = set.union(EffectSet::LOCK),
                     other => {
                         self.error(err_code, format!("unknown effect name '{other}'"), arg.span);
                     }
@@ -6609,6 +6631,72 @@ impl<'a> TypeChecker<'a> {
                     self.check_expr(&args[2].value, &t1, scopes);
                     self.set_call_target((span.lo, span.hi), CallTarget::BuiltinClamp);
                     return self.record_expr_ty(span, t1);
+                }
+                "heap_alloc" => {
+                    if generics.len() != 1 || !args.is_empty() {
+                        self.error(
+                            "E0423",
+                            "heap_alloc<T>() expects 1 type arg and no value args",
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                    let elem = self.resolve_type(&generics[0]);
+                    if elem == Type::Unit || elem == Type::Error {
+                        self.error("E0423", "heap_alloc<T>() cannot allocate this type", span);
+                        return Type::Error;
+                    }
+                    self.add_effect(EffectSet::ALLOC);
+                    self.uses_pointermath = true;
+                    self.set_call_target(
+                        (span.lo, span.hi),
+                        CallTarget::HeapAlloc { elem: elem.clone() },
+                    );
+                    return self.record_expr_ty(span, Type::MutPtr(Box::new(elem)));
+                }
+                "heap_free" => {
+                    if generics.len() != 1 || args.len() != 1 {
+                        self.error(
+                            "E0423",
+                            "heap_free<T>(p) expects 1 type arg and 1 value arg",
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                    if !self.in_unsafe {
+                        self.error("E0437", "heap_free() requires an unsafe block", span);
+                    }
+                    let elem = self.resolve_type(&generics[0]);
+                    let pt = Type::MutPtr(Box::new(elem.clone()));
+                    self.check_expr(&args[0].value, &pt, scopes);
+                    self.add_effect(EffectSet::ALLOC);
+                    self.set_call_target(
+                        (span.lo, span.hi),
+                        CallTarget::HeapFree { elem },
+                    );
+                    return self.record_expr_ty(span, Type::Unit);
+                }
+                "heap_check_access" => {
+                    if generics.len() != 1 || args.len() != 1 {
+                        self.error(
+                            "E0423",
+                            "heap_check_access<T>(p) expects 1 type arg and 1 value arg",
+                            span,
+                        );
+                        return Type::Error;
+                    }
+                    if !self.in_unsafe {
+                        self.error(
+                            "E0437",
+                            "heap_check_access() requires an unsafe block",
+                            span,
+                        );
+                    }
+                    let elem = self.resolve_type(&generics[0]);
+                    let pt = Type::MutPtr(Box::new(elem));
+                    self.check_expr(&args[0].value, &pt, scopes);
+                    self.set_call_target((span.lo, span.hi), CallTarget::HeapCheckAccess);
+                    return self.record_expr_ty(span, Type::Unit);
                 }
                 "enable_ftz_daz" => {
                     self.set_call_target((span.lo, span.hi), CallTarget::BuiltinEnableFtzDaz);

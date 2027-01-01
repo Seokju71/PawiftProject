@@ -12,7 +12,7 @@ func intrinsic_monotonic_ms() -> u64;
 func intrinsic_monotonic_us() -> u64;
 
 @intrinsic("rt_sleep_ms")
-@effect(none)
+@effect(blocking)
 @cold
 func intrinsic_sleep_ms(ms: u32);
 

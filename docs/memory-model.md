@@ -109,6 +109,12 @@ func loadAndProcess() -> f32 {
 - `String`은 `@cold` 전용이며 `s.bytes() -> Span<u8>`으로 Track A에 0-복사 전달하고, `s.c_str() -> Ptr<u8>`으로 C ABI에 넘긴다.
 - `b"..."`는 정적 ROM `Span<u8>`, `FixedStr64`는 64B 스택 버퍼다. 상세 API는 [stdlib.md](stdlib.md) 참조.
 
+### 2.6 관리 힙 (`heap` / `heap_alloc` / `heap_free`)
+
+- `heap_alloc<T>()`는 0으로 초기화된 요청 크기(내부 16B 헤더 포함)를 할당하고 `MutPtr<T>`를 반환한다. `heap_free<T>(p)`는 `nil`이면 무시하고, 디버그 가드 빌드에서 유효성을 검사한 뒤 `Finalize(p^)`로 관리형 필드(`String`/`[T]` 등)를 정리하고 해제한다. 참조 카운트 포인터(`Box`/`Rc`/`Arc`)의 자동 Drop은 없으며 해제는 명시적이다.
+- 디버그 가드 빌드(`S2P_RT_GUARD`)는 할당 레지스트리로 이중 해제·해제 후 접근을 트랩하고 해제 메모리를 `$DD`로 채운다. 릴리스 빌드의 헤더 검사는 이중 해제만 탐지하며 해제 후 접근은 탐지하지 않는다(신뢰 경계). `heap_check_access<T>(p)`는 `unsafe`에서 디버그 레지스트리를 조회하는 수동 검사이고, `live_blocks`/`live_bytes`/`total_allocs`/`total_frees`는 프로세스 누적 통계를 반환한다.
+- `@realtime`에서는 사용할 수 없다(`E0301`, `Alloc`). 이 규칙은 `unsafe`나 `@pas`로 우회할 수 없다.
+
 ## 3. 수명과 무효화 규칙 (`E0445`)
 
 Span/포인터 무효화는 어휘적 borrow 분석으로 **정적으로 검사(`E0445`)**한다. 타입체커는 각 `Span<T>`/`c_str` 포인터의 백킹 스토어(루트 변수)를 추적하고, borrow가 살아있는 동안 백킹 스토어 변이를 거부한다.

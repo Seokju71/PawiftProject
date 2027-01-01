@@ -9,12 +9,12 @@ enum IoError {
 }
 
 @intrinsic("rt_fs_read_text")
-@effect(io, exception, alloc)
+@effect(io, exception, alloc, blocking, syscall)
 @cold
 func intrinsic_fs_read_text(path: String, data: inout String) -> i32;
 
 @intrinsic("rt_fs_write_text")
-@effect(io, exception, alloc)
+@effect(io, exception, alloc, blocking, syscall)
 @cold
 func intrinsic_fs_write_text(path: String, text: String) -> i32;
 

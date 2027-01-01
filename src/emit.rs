@@ -563,6 +563,33 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // Heap release helpers: finalize managed element storage before free.
+        let mut heap_free_elems: Vec<Type> = Vec::new();
+        collect_heap_free_elems_program(self.unit, &program.decls, &mut heap_free_elems);
+        let mut seen_heap_free: HashSet<String> = HashSet::new();
+        for elem in heap_free_elems {
+            if elem.contains_generic() || elem == Type::Error || elem == Type::Unit {
+                continue;
+            }
+            let ptr_ty = Type::MutPtr(Box::new(elem));
+            let hname = format!(
+                "_pawift_heap_free_{}",
+                ptr_ty.pascal_type(self.interner)
+            );
+            if !seen_heap_free.insert(hname.clone()) {
+                continue;
+            }
+            let ptr_pas = ptr_ty.pascal_type(self.interner);
+            let _ = writeln!(out, "procedure {hname}(p: {ptr_pas}); inline;");
+            out.push_str("begin\n");
+            out.push_str("  if p <> nil then begin\n");
+            out.push_str("    rt_heap_check_free(p);\n");
+            out.push_str("    Finalize(p^);\n");
+            out.push_str("    rt_heap_free(p);\n");
+            out.push_str("  end;\n");
+            out.push_str("end;\n\n");
+        }
+
         // Optional constructors (_some, _none)
         for (opt_alias, inner_ty) in &self.unit.opt_types {
             let inner_pas = inner_ty.pascal_type(self.interner);
@@ -2625,6 +2652,27 @@ impl<'a> FnEmitter<'a> {
                                 return format!("LongInt({a}.Cap - {a}.Offset)");
                             }
                         }
+                        CallTarget::HeapAlloc { elem } => {
+                            let ptr_ty = Type::MutPtr(Box::new(elem.clone()));
+                            return format!(
+                                "{}(rt_heap_alloc(SizeOf({})))",
+                                ptr_ty.pascal_type(self.emitter.interner),
+                                elem.pascal_type(self.emitter.interner)
+                            );
+                        }
+                        CallTarget::HeapFree { elem } => {
+                            let p = self.emit_expr(&args[0].value, depth, pre);
+                            let ptr_ty = Type::MutPtr(Box::new(elem.clone()));
+                            let hname = format!(
+                                "_pawift_heap_free_{}",
+                                ptr_ty.pascal_type(self.emitter.interner)
+                            );
+                            return format!("{hname}({p})");
+                        }
+                        CallTarget::HeapCheckAccess => {
+                            let p = self.emit_expr(&args[0].value, depth, pre);
+                            return format!("rt_heap_check_access({p})");
+                        }
                         CallTarget::PtrRead => {
                             if let Expr::Member { base, .. } = callee.as_ref() {
                                 let p = self.emit_expr(base, depth, pre);
@@ -3128,6 +3176,146 @@ fn collect_expr_free_targets(expr: &Expr, out: &mut Vec<String>) {
             }
         }
         Expr::FnLit { body, .. } => collect_block_free_targets(body, out),
+        _ => {}
+    }
+}
+
+fn collect_heap_free_elems_program(unit: &Unit, decls: &[Decl], out: &mut Vec<Type>) {
+    for decl in decls {
+        match decl {
+            Decl::Const { value, .. } => collect_heap_free_elems_expr(value, out),
+            Decl::Var { init: Some(e), .. } => collect_heap_free_elems_expr(e, out),
+            Decl::Func(f) => {
+                if let Some(body) = &f.body {
+                    collect_heap_free_elems_block(body, out);
+                }
+            }
+            Decl::Struct(s) => {
+                for m in &s.methods {
+                    if let Some(body) = &m.body {
+                        collect_heap_free_elems_block(body, out);
+                    }
+                }
+            }
+            Decl::Extension(ext) => {
+                for m in &ext.methods {
+                    if let Some(body) = &m.body {
+                        collect_heap_free_elems_block(body, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for inst in &unit.mono_instances {
+        if let Some(body) = &inst.body {
+            collect_heap_free_elems_block(body, out);
+        }
+    }
+    for inst in &unit.mono_method_instances {
+        if let Some(body) = &inst.body {
+            collect_heap_free_elems_block(body, out);
+        }
+    }
+    for lit in &unit.fn_lits {
+        collect_heap_free_elems_block(&lit.body, out);
+    }
+}
+
+fn collect_heap_free_elems_block(block: &Block, out: &mut Vec<Type>) {
+    for stmt in &block.stmts {
+        collect_heap_free_elems_stmt(stmt, out);
+    }
+}
+
+fn collect_heap_free_elems_stmt(stmt: &Stmt, out: &mut Vec<Type>) {
+    match stmt {
+        Stmt::Let { init: Some(e), .. } | Stmt::Var { init: Some(e), .. } => {
+            collect_heap_free_elems_expr(e, out);
+        }
+        Stmt::Assign { lhs, rhs, .. } => {
+            collect_heap_free_elems_expr(lhs, out);
+            collect_heap_free_elems_expr(rhs, out);
+        }
+        Stmt::Expr { expr, .. } => collect_heap_free_elems_expr(expr, out),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_heap_free_elems_expr(cond, out);
+            collect_heap_free_elems_block(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_heap_free_elems_stmt(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_heap_free_elems_expr(cond, out);
+            collect_heap_free_elems_block(body, out);
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_heap_free_elems_expr(iter, out);
+            collect_heap_free_elems_block(body, out);
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_heap_free_elems_expr(scrutinee, out);
+            for arm in arms {
+                collect_heap_free_elems_block(&arm.body, out);
+            }
+        }
+        Stmt::Return { value: Some(e), .. } => collect_heap_free_elems_expr(e, out),
+        Stmt::Block(b) | Stmt::Unsafe { body: b, .. } => {
+            collect_heap_free_elems_block(b, out);
+        }
+        Stmt::Defer { expr, .. } => collect_heap_free_elems_expr(expr, out),
+        _ => {}
+    }
+}
+
+fn collect_heap_free_elems_expr(expr: &Expr, out: &mut Vec<Type>) {
+    if let Some(CallTarget::HeapFree { elem }) = &expr.meta().call_target {
+        out.push(elem.clone());
+    }
+    match expr {
+        Expr::StrInterp { parts, .. } => {
+            for p in parts {
+                if let StrInterpPart::Expr { expr, .. } = p {
+                    collect_heap_free_elems_expr(expr, out);
+                }
+            }
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::Unwrap { operand, .. }
+        | Expr::Propagate { operand, .. } => collect_heap_free_elems_expr(operand, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_heap_free_elems_expr(lhs, out);
+            collect_heap_free_elems_expr(rhs, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_heap_free_elems_expr(callee, out);
+            for a in args {
+                collect_heap_free_elems_expr(&a.value, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_heap_free_elems_expr(base, out);
+            collect_heap_free_elems_expr(index, out);
+        }
+        Expr::Member { base, .. } => collect_heap_free_elems_expr(base, out),
+        Expr::Range { start, end, .. } => {
+            collect_heap_free_elems_expr(start, out);
+            collect_heap_free_elems_expr(end, out);
+        }
+        Expr::ArrayLit { elems, .. } => {
+            for e in elems {
+                collect_heap_free_elems_expr(e, out);
+            }
+        }
+        Expr::FnLit { body, .. } => collect_heap_free_elems_block(body, out),
         _ => {}
     }
 }
