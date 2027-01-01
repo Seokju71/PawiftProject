@@ -42,7 +42,8 @@ Pawift는 `@realtime`(Track A)과 일반/`@cold`(Track B) 투트랙, 정적 effe
 - 테스트: `tests/multiunit.rs::mu_cross_unit_managed_result_type_identity`(직접/전이 유닛 + 관리형 Result 반환·로컬 생성, FPC 실행까지), `tests/fs.rs` Result 기반으로 갱신.
 - `?` 전파 연산자 구현: `Result<T,E>`(같은 오류 타입 반환 함수)와 `T?`(Optional 반환 함수)에서 성공/`some` 값 추출, 실패 시 `err(e)`/`none`으로 조기 반환. `&&`/`||`/`??` 우변은 `E0403`으로 금지. `@realtime`·조기 반환 시 `defer` 정리 지원. 테스트 `tests/try_propagate.rs`(5개).
 - typed IR 도입 범위 결정: [0006-typed-ir-scope.md](0006-typed-ir-scope.md).
-- 다음 작업: Phase 1a typed HIR/MIR 구현(교차 유닛 const-generic struct 모노/메서드 포함), 그 후 Phase 1 제네릭 타입(`Box<T>`)·컬렉션.
+- Phase 1a typed HIR/MIR 구현 완료: `src/ir.rs` 데이터 모델 + `src/lower.rs` 하향, `src/emit.rs`는 IR만 소비(호출 대상/표현식 타입/지역 타입/별칭/모노 본문 내장). 자세한 내용은 [0006-typed-ir-scope.md](0006-typed-ir-scope.md).
+- 다음 작업: Phase 1b 교차 유닛 모노모픽화·별칭 소유권 정리, 그 후 Phase 1 제네릭 타입(`Box<T>`)·컬렉션.
 
 ## 결과와 주의점
 

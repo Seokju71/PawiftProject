@@ -384,7 +384,8 @@ where
         imported_map.insert(uname.clone(), iu);
 
         if emit_code && !diags.iter().any(|(_, d)| d.severity == Severity::Error) {
-            let own_aliases = emit::type_alias_names(&pu.program, &checked, &interner);
+            let unit_ir = crate::lower::lower(&pu.name, &pu.program, &checked, &interner);
+            let own_aliases = unit_ir.type_alias_names();
             let mut skip_type_aliases: HashSet<String> = HashSet::new();
             let mut extra_uses: Vec<String> = Vec::new();
             for alias in &own_aliases {
@@ -401,12 +402,11 @@ where
                 }
             }
             let opts = EmitOptions {
-                imports: pu.imports.clone(),
                 use_visibility: true,
                 skip_type_aliases,
                 extra_uses,
             };
-            let pas = emit::emit_with_options(&pu.name, &pu.program, &checked, &interner, &opts);
+            let pas = emit::emit_with_options(&unit_ir, &interner, &opts);
             emitted_units.push((pu.name.clone(), pas));
         }
     }

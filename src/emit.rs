@@ -1,16 +1,15 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::ast::*;
-use crate::span::{Interner, Span, Sym};
+use crate::ast::{AssignOp, BinOp, Passing, Pattern, UnOp};
+use crate::ir::*;
+use crate::span::{Interner, Sym};
 use crate::ty::{
     enum_case_pascal_name, mangle_pascal_ident, variant_field_pascal_name, Type,
 };
-use crate::typecheck::{CallTarget, CheckedProgram, FnKey, FuncId, MonoInstance, MonoMethodInstance};
 
 #[derive(Debug, Clone, Default)]
 pub struct EmitOptions {
-    pub imports: Vec<String>,
     pub use_visibility: bool,
     /// Type aliases already declared by an imported unit (or the runtime).
     /// The emitter references them instead of re-declaring a distinct type.
@@ -21,460 +20,61 @@ pub struct EmitOptions {
     pub extra_uses: Vec<String>,
 }
 
-pub fn emit(
-    unit_name: &str,
-    program: &Program,
-    checked: &CheckedProgram,
-    interner: &Interner,
-) -> String {
-    emit_with_options(unit_name, program, checked, interner, &EmitOptions::default())
+pub fn emit(unit: &Unit, interner: &Interner) -> String {
+    emit_with_options(unit, interner, &EmitOptions::default())
 }
 
 pub fn emit_with_options(
-    unit_name: &str,
-    program: &Program,
-    checked: &CheckedProgram,
+    unit: &Unit,
     interner: &Interner,
     opts: &EmitOptions,
 ) -> String {
     let mut e = Emitter {
-        unit_name,
-        checked,
+        unit,
         interner,
         opts,
-        array_types: BTreeMap::new(),
-        opt_types: BTreeMap::new(),
-        ptr_types: BTreeMap::new(),
-        span_types: BTreeMap::new(),
-        dyn_arr_types: BTreeMap::new(),
-        res_types: BTreeMap::new(),
-        fn_ptr_types: BTreeMap::new(),
-        minmax_types: BTreeMap::new(),
-        local_array_consts: HashMap::new(),
-        byte_str_consts: HashMap::new(),
         const_ints: HashMap::new(),
     };
-    e.emit_program(program)
-}
-
-/// Collect the names of all structural type aliases the emitter would declare
-/// for this unit (excluding aliases shared from `runtime/s2p_rt.pas`).
-pub fn type_alias_names(
-    program: &Program,
-    checked: &CheckedProgram,
-    interner: &Interner,
-) -> HashSet<String> {
-    let opts = EmitOptions::default();
-    let mut e = Emitter {
-        unit_name: "",
-        checked,
-        interner,
-        opts: &opts,
-        array_types: BTreeMap::new(),
-        opt_types: BTreeMap::new(),
-        ptr_types: BTreeMap::new(),
-        span_types: BTreeMap::new(),
-        dyn_arr_types: BTreeMap::new(),
-        res_types: BTreeMap::new(),
-        fn_ptr_types: BTreeMap::new(),
-        minmax_types: BTreeMap::new(),
-        local_array_consts: HashMap::new(),
-        byte_str_consts: HashMap::new(),
-        const_ints: HashMap::new(),
-    };
-    e.collect_all_types(program);
-    let mut out = HashSet::new();
-    for k in e.array_types.keys() {
-        out.insert(k.clone());
-    }
-    for k in e.opt_types.keys() {
-        out.insert(k.clone());
-    }
-    for k in e.ptr_types.keys() {
-        if !is_rt_shared_type(k) {
-            out.insert(k.clone());
-        }
-    }
-    for k in e.span_types.keys() {
-        if !is_rt_shared_type(k) {
-            out.insert(k.clone());
-        }
-    }
-    for k in e.dyn_arr_types.keys() {
-        if !is_rt_shared_type(k) {
-            out.insert(k.clone());
-        }
-    }
-    for k in e.res_types.keys() {
-        out.insert(k.clone());
-    }
-    for k in e.fn_ptr_types.keys() {
-        out.insert(k.clone());
-    }
-    out
-}
-
-pub(crate) fn is_rt_shared_type(name: &str) -> bool {
-    matches!(
-        name,
-        "Pi8" | "Pi16" | "Pi32" | "Pi64" | "Pu8" | "Pu16" | "Pu32" | "Pu64"
-        | "Pf32" | "Pf64" | "Pbool" | "PString"
-        | "TSpan_i8" | "TSpan_i16" | "TSpan_i32" | "TSpan_i64"
-        | "TSpan_u8" | "TSpan_u16" | "TSpan_u32" | "TSpan_u64"
-        | "TSpan_f32" | "TSpan_f64" | "TSpan_bool"
-        | "TDynArr_i8" | "TDynArr_i16" | "TDynArr_i32" | "TDynArr_i64"
-        | "TDynArr_u8" | "TDynArr_u16" | "TDynArr_u32" | "TDynArr_u64"
-        | "TDynArr_f32" | "TDynArr_f64" | "TDynArr_bool" | "TDynArr_String"
-    )
+    e.emit_program()
 }
 
 struct Emitter<'a> {
-    unit_name: &'a str,
-    checked: &'a CheckedProgram,
+    unit: &'a Unit,
     interner: &'a Interner,
     opts: &'a EmitOptions,
     const_ints: HashMap<Sym, i64>,
-    array_types: BTreeMap<String, (u32, String)>,
-    opt_types: BTreeMap<String, Type>,
-    ptr_types: BTreeMap<String, Type>,
-    span_types: BTreeMap<String, Type>,
-    dyn_arr_types: BTreeMap<String, Type>,
-    res_types: BTreeMap<String, (Type, Type)>,
-    fn_ptr_types: BTreeMap<String, (Vec<Type>, Type)>,
-    minmax_types: BTreeMap<String, Type>,
-    local_array_consts: HashMap<(u32, u32), String>,
-    byte_str_consts: HashMap<(u32, u32), (String, usize)>,
 }
 
 impl<'a> Emitter<'a> {
-    fn collect_array_type(&mut self, ty: &Type) {
-        match ty {
-            Type::Array { elem, len } => {
-                self.collect_array_type(elem);
-                let alias = ty.pascal_type(self.interner);
-                self.array_types
-                    .entry(alias)
-                    .or_insert((*len, elem.pascal_type(self.interner)));
-            }
-            Type::Optional(inner) => {
-                self.collect_array_type(inner);
-                let alias = ty.pascal_type(self.interner);
-                self.opt_types.entry(alias).or_insert((**inner).clone());
-            }
-            Type::Ptr(elem) | Type::MutPtr(elem) => {
-                self.collect_array_type(elem);
-                let alias = ty.pascal_type(self.interner);
-                self.ptr_types.entry(alias).or_insert((**elem).clone());
-            }
-            Type::Span(elem) => {
-                self.collect_array_type(elem);
-                let ptr_alias = Type::Ptr(elem.clone()).pascal_type(self.interner);
-                self.ptr_types.entry(ptr_alias).or_insert((**elem).clone());
-                let alias = ty.pascal_type(self.interner);
-                self.span_types.entry(alias).or_insert((**elem).clone());
-            }
-            Type::DynArray(elem) => {
-                self.collect_array_type(elem);
-                let alias = ty.pascal_type(self.interner);
-                self.dyn_arr_types.entry(alias).or_insert((**elem).clone());
-            }
-            Type::Result { ok, err } => {
-                self.collect_array_type(ok);
-                self.collect_array_type(err);
-                let alias = ty.pascal_type(self.interner);
-                self.res_types
-                    .entry(alias)
-                    .or_insert(((**ok).clone(), (**err).clone()));
-            }
-            Type::FuncPtr { params, ret, .. } => {
-                for p in params {
-                    self.collect_array_type(p);
-                }
-                self.collect_array_type(ret);
-                let alias = ty.pascal_type(self.interner);
-                self.fn_ptr_types
-                    .entry(alias)
-                    .or_insert((params.clone(), (**ret).clone()));
-            }
-            _ => {}
-        }
-    }
-
     fn type_skipped(&self, alias: &str) -> bool {
-        self.opts.skip_type_aliases.contains(alias)
-            || is_rt_shared_type(alias)
+        self.opts.skip_type_aliases.contains(alias) || is_rt_shared_type(alias)
     }
 
-    fn collect_local_array_consts(
-        &mut self,
-        blk: &Block,
-        fn_key: &FnKey,
-        const_lines: &mut Vec<String>,
-    ) {
-        for stmt in &blk.stmts {
-            match stmt {
-                Stmt::Let {
-                    name,
-                    init: Some(init_e),
-                    ..
-                }
-                | Stmt::Var {
-                    name,
-                    init: Some(init_e),
-                    ..
-                } => {
-                    if matches!(init_e, Expr::ArrayLit { .. }) {
-                        if let Some(ty) = self.checked.local_types.get(&(fn_key.clone(), *name)) {
-                            let vname = mangle_pascal_ident(self.interner.resolve(*name));
-                            let cname = format!("_c_{vname}_0");
-                            let val_str = self.emit_const_expr(init_e);
-                            const_lines.push(format!(
-                                "  {cname}: {} = {val_str};",
-                                ty.pascal_type(self.interner)
-                            ));
-                            let sp = init_e.span();
-                            self.local_array_consts.insert((sp.lo, sp.hi), cname);
-                        }
-                    }
-                }
-                Stmt::If {
-                    then_blk, else_blk, ..
-                } => {
-                    self.collect_local_array_consts(then_blk, fn_key, const_lines);
-                    if let Some(eb) = else_blk {
-                        if let Stmt::Block(b) = eb.as_ref() {
-                            self.collect_local_array_consts(b, fn_key, const_lines);
-                        }
-                    }
-                }
-                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Unsafe { body, .. } => {
-                    self.collect_local_array_consts(body, fn_key, const_lines);
-                }
-                Stmt::Block(b) => self.collect_local_array_consts(b, fn_key, const_lines),
-                _ => {}
-            }
-        }
-    }
+    fn emit_program(&mut self) -> String {
+        let program = self.unit;
 
-    fn collect_byte_strs_in_block(&mut self, block: &Block, const_lines: &mut Vec<String>) {
-        for stmt in &block.stmts {
-            match stmt {
-                Stmt::Let { init: Some(e), .. } | Stmt::Var { init: Some(e), .. } => {
-                    self.collect_byte_strs_in_expr(e, const_lines);
-                }
-                Stmt::Assign { lhs, rhs, .. } => {
-                    self.collect_byte_strs_in_expr(lhs, const_lines);
-                    self.collect_byte_strs_in_expr(rhs, const_lines);
-                }
-                Stmt::Expr { expr: e, .. } | Stmt::Return { value: Some(e), .. } => {
-                    self.collect_byte_strs_in_expr(e, const_lines);
-                }
-                Stmt::If {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    self.collect_byte_strs_in_expr(cond, const_lines);
-                    self.collect_byte_strs_in_block(then_blk, const_lines);
-                    if let Some(eb) = else_blk {
-                        match eb.as_ref() {
-                            Stmt::Block(b) => self.collect_byte_strs_in_block(b, const_lines),
-                            other => {
-                                let tmp = Block {
-                                    stmts: vec![other.clone()],
-                                    span: block.span,
-                                };
-                                self.collect_byte_strs_in_block(&tmp, const_lines);
-                            }
-                        }
-                    }
-                }
-                Stmt::While { cond, body, .. } => {
-                    self.collect_byte_strs_in_expr(cond, const_lines);
-                    self.collect_byte_strs_in_block(body, const_lines);
-                }
-                Stmt::For { iter, body, .. } => {
-                    self.collect_byte_strs_in_expr(iter, const_lines);
-                    self.collect_byte_strs_in_block(body, const_lines);
-                }
-                Stmt::Match { scrutinee, arms, .. } => {
-                    self.collect_byte_strs_in_expr(scrutinee, const_lines);
-                    for arm in arms {
-                        self.collect_byte_strs_in_block(&arm.body, const_lines);
-                    }
-                }
-                Stmt::Unsafe { body, .. } | Stmt::Block(body) => {
-                    self.collect_byte_strs_in_block(body, const_lines);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn collect_byte_strs_in_expr(&mut self, expr: &Expr, const_lines: &mut Vec<String>) {
-        match expr {
-            Expr::ByteStr { value, span } => {
-                let key = (span.lo, span.hi);
-                if self.byte_str_consts.contains_key(&key) {
-                    return;
-                }
-                let bytes = self.interner.resolve(*value).as_bytes();
-                let idx = self.byte_str_consts.len();
-                let cname = format!("_bstr_{idx}");
-                if !bytes.is_empty() {
-                    let elems: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-                    const_lines.push(format!(
-                        "  {cname}: array[0..{}] of Byte = ({});",
-                        bytes.len() - 1,
-                        elems.join(", ")
-                    ));
-                }
-                self.byte_str_consts.insert(key, (cname, bytes.len()));
-            }
-            Expr::StrInterp { parts, .. } => {
-                for p in parts {
-                    if let StrInterpPart::Expr { expr: e, .. } = p {
-                        self.collect_byte_strs_in_expr(e, const_lines);
-                    }
-                }
-            }
-            Expr::Unary { operand, .. }
-            | Expr::Cast { expr: operand, .. }
-            | Expr::Unwrap { operand, .. }
-            | Expr::Propagate { operand, .. } => {
-                self.collect_byte_strs_in_expr(operand, const_lines);
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.collect_byte_strs_in_expr(lhs, const_lines);
-                self.collect_byte_strs_in_expr(rhs, const_lines);
-            }
-            Expr::Call { callee, args, .. } => {
-                self.collect_byte_strs_in_expr(callee, const_lines);
-                for a in args {
-                    self.collect_byte_strs_in_expr(&a.value, const_lines);
-                }
-            }
-            Expr::Index { base, index, .. } => {
-                self.collect_byte_strs_in_expr(base, const_lines);
-                self.collect_byte_strs_in_expr(index, const_lines);
-            }
-            Expr::Member { base, .. } => {
-                self.collect_byte_strs_in_expr(base, const_lines);
-            }
-            Expr::Range { start, end, .. } => {
-                self.collect_byte_strs_in_expr(start, const_lines);
-                self.collect_byte_strs_in_expr(end, const_lines);
-            }
-            Expr::ArrayLit { elems, .. } => {
-                for e in elems {
-                    self.collect_byte_strs_in_expr(e, const_lines);
-                }
-            }
-            Expr::FnLit { body, .. } => {
-                self.collect_byte_strs_in_block(body, const_lines);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_all_types(&mut self, _program: &Program) {
-        for ty in self.checked.global_types.values() {
-            self.collect_array_type(ty);
-        }
-        for sig in &self.checked.func_sigs {
-            if sig.generics.is_empty() {
-                for (_, _, pt) in &sig.params {
-                    self.collect_array_type(pt);
-                }
-                self.collect_array_type(&sig.ret);
-            }
-        }
-        for inst in &self.checked.mono_instances {
-            for (_, _, pt) in &inst.params {
-                self.collect_array_type(pt);
-            }
-            self.collect_array_type(&inst.ret);
-        }
-        for mono in &self.checked.struct_monos {
-            for (_, ft) in &mono.fields {
-                self.collect_array_type(ft);
-            }
-        }
-        for inst in &self.checked.mono_method_instances {
-            for (_, _, pt) in &inst.params {
-                self.collect_array_type(pt);
-            }
-            self.collect_array_type(&inst.ret);
-        }
-        for sdef in self.checked.structs.values() {
-            for (_, ft) in &sdef.fields {
-                self.collect_array_type(ft);
-            }
-            for msig in sdef.methods.values() {
-                for (_, _, pt) in &msig.params {
-                    self.collect_array_type(pt);
-                }
-                self.collect_array_type(&msig.ret);
-            }
-        }
-        for edef in self.checked.enums.values() {
-            for (_, payload) in &edef.cases {
-                for pt in payload {
-                    self.collect_array_type(pt);
-                }
-            }
-        }
-        for ty in self.checked.local_types.values() {
-            self.collect_array_type(ty);
-        }
-        for ty in self.checked.expr_types.values() {
-            self.collect_array_type(ty);
-        }
-        for (&(lo, hi), ct) in &self.checked.call_targets {
-            if matches!(
-                ct,
-                CallTarget::BuiltinMin | CallTarget::BuiltinMax | CallTarget::BuiltinClamp
-            ) {
-                if let Some(ty) = self.checked.expr_types.get(&(lo, hi)) {
-                    let code = ty.mangle_code(self.interner);
-                    self.minmax_types.entry(code).or_insert_with(|| ty.clone());
-                }
-            }
-        }
-
-    }
-
-    fn emit_program(&mut self, program: &Program) -> String {
-        self.collect_all_types(program);
-
-        let has_main = program
-            .decls
-            .iter()
-            .any(|d| matches!(d, Decl::Func(f) if self.interner.resolve(f.name) == "main"));
+        let has_main = program.has_main;
 
         let mut out = String::new();
         if has_main {
-            let _ = writeln!(out, "program {};", self.unit_name);
+            let _ = writeln!(out, "program {};", self.unit.name);
         } else {
-            let _ = writeln!(out, "unit {};", self.unit_name);
+            let _ = writeln!(out, "unit {};", self.unit.name);
         }
         out.push_str("{$mode objfpc}{$H+}\n");
         out.push_str("{$modeswitch advancedrecords}\n");
-        if self.checked.uses_pointermath {
+        if self.unit.uses_pointermath {
             out.push_str("{$POINTERMATH ON}\n");
         }
         out.push_str("{$BOOLEVAL OFF}\n");
 
         let mut linklibs = Vec::new();
-        for (decl_idx, decl) in program.decls.iter().enumerate() {
-            if matches!(decl, Decl::Func(_)) {
-                if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
-                    if let Some(ext) = self.checked.externs.get(&fid) {
-                        if let Some(ref lib) = ext.lib {
-                            if !linklibs.contains(lib) {
-                                linklibs.push(lib.clone());
-                            }
+        for decl in program.decls.iter() {
+            if let Decl::Func(f) = decl {
+                if let Some(ext) = &f.extern_info {
+                    if let Some(ref lib) = ext.lib {
+                        if !linklibs.contains(lib) {
+                            linklibs.push(lib.clone());
                         }
                     }
                 }
@@ -489,26 +89,22 @@ impl<'a> Emitter<'a> {
             out.push_str("interface\n\n");
         }
         let mut pas_uses_prefix = String::new();
-        for decl in &program.decls {
-            if let Decl::PasUses { units, .. } = decl {
-                for u_sym in units {
-                    let raw = self.interner.resolve(*u_sym);
-                    if let Some((cond, unit_name)) = raw.split_once(':') {
-                        let _ = write!(
-                            pas_uses_prefix,
-                            "{{$ifdef {cond}}}{unit_name}, {{$endif}}"
-                        );
-                    } else {
-                        let _ = write!(pas_uses_prefix, "{raw}, ");
-                    }
-                }
+        for pu in &program.pas_uses {
+            if let Some(cond) = &pu.cond {
+                let _ = write!(
+                    pas_uses_prefix,
+                    "{{$ifdef {cond}}}{}, {{$endif}}",
+                    pu.unit
+                );
+            } else {
+                let _ = write!(pas_uses_prefix, "{}, ", pu.unit);
             }
         }
         let mut deps: Vec<String> = Vec::new();
-        if self.checked.uses_sysutils {
+        if self.unit.uses_sysutils {
             deps.push("SysUtils".to_string());
         }
-        for imp in &self.opts.imports {
+        for imp in &self.unit.imports {
             if !deps.contains(imp) {
                 deps.push(imp.clone());
             }
@@ -525,19 +121,19 @@ impl<'a> Emitter<'a> {
         }
 
         let is_visible_in_iface = |sym: Sym| -> bool {
-            has_main || !self.opts.use_visibility || self.checked.pub_names.contains(&sym)
+            has_main || !self.opts.use_visibility || self.unit.pub_names.contains(&sym)
         };
 
 
         // Type section (public types if unit, all types if program)
-        let has_type_decls = !self.checked.struct_monos.is_empty()
-            || self.array_types.keys().any(|k| !self.type_skipped(k))
-            || self.opt_types.keys().any(|k| !self.type_skipped(k))
-            || self.ptr_types.keys().any(|k| !self.type_skipped(k))
-            || self.span_types.keys().any(|k| !self.type_skipped(k))
-            || self.dyn_arr_types.keys().any(|k| !self.type_skipped(k))
-            || self.res_types.keys().any(|k| !self.type_skipped(k))
-            || self.fn_ptr_types.keys().any(|k| !self.type_skipped(k))
+        let has_type_decls = !self.unit.struct_monos.is_empty()
+            || self.unit.array_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.opt_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.ptr_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.span_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.dyn_arr_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.res_types.keys().any(|k| !self.type_skipped(k))
+            || self.unit.fn_ptr_types.keys().any(|k| !self.type_skipped(k))
             || program.decls.iter().any(|d| match d {
                 Decl::Struct(s) => is_visible_in_iface(s.name),
                 Decl::Enum(e) => is_visible_in_iface(e.name),
@@ -547,8 +143,8 @@ impl<'a> Emitter<'a> {
         if has_type_decls {
             out.push_str("type\n");
             let mut first_block = true;
-            if self.array_types.keys().any(|k| !self.type_skipped(k)) {
-                for (alias, (len, elem_pas)) in &self.array_types {
+            if self.unit.array_types.keys().any(|k| !self.type_skipped(k)) {
+                for (alias, (len, elem_pas)) in &self.unit.array_types {
                     if self.type_skipped(alias) {
                         continue;
                     }
@@ -556,7 +152,7 @@ impl<'a> Emitter<'a> {
                 }
                 first_block = false;
             }
-            for (ptr_alias, elem_ty) in &self.ptr_types {
+            for (ptr_alias, elem_ty) in &self.unit.ptr_types {
                 if self.type_skipped(ptr_alias) {
                     continue;
                 }
@@ -566,7 +162,7 @@ impl<'a> Emitter<'a> {
                 first_block = false;
                 let _ = writeln!(out, "  {ptr_alias} = ^{};", elem_ty.pascal_type(self.interner));
             }
-            for (span_alias, elem_ty) in &self.span_types {
+            for (span_alias, elem_ty) in &self.unit.span_types {
                 if self.type_skipped(span_alias) {
                     continue;
                 }
@@ -580,7 +176,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(out, "      Len: LongInt;");
                 let _ = writeln!(out, "    end;");
             }
-            for (da_alias, elem_ty) in &self.dyn_arr_types {
+            for (da_alias, elem_ty) in &self.unit.dyn_arr_types {
                 if self.type_skipped(da_alias) {
                     continue;
                 }
@@ -590,7 +186,7 @@ impl<'a> Emitter<'a> {
                 first_block = false;
                 let _ = writeln!(out, "  {da_alias} = array of {};", elem_ty.pascal_type(self.interner));
             }
-            for (fn_alias, (params, ret)) in &self.fn_ptr_types {
+            for (fn_alias, (params, ret)) in &self.unit.fn_ptr_types {
                 if self.type_skipped(fn_alias) {
                     continue;
                 }
@@ -618,7 +214,7 @@ impl<'a> Emitter<'a> {
                     );
                 }
             }
-            for (opt_alias, inner_ty) in &self.opt_types {
+            for (opt_alias, inner_ty) in &self.unit.opt_types {
                 if self.type_skipped(opt_alias) {
                     continue;
                 }
@@ -652,7 +248,7 @@ impl<'a> Emitter<'a> {
                             out.push('\n');
                         }
                         first_block = false;
-                        if let Some(&al) = self.checked.align_attrs.get(&s.name) {
+                        if let Some(al) = s.align {
                             let _ = writeln!(out, "  {{$PUSH}}{{$CODEALIGN RECORDMIN={al}}}");
                             self.emit_struct_type(s, &mut out);
                             out.push_str("  {$POP}\n");
@@ -664,7 +260,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             self.emit_struct_mono_types(&mut out, true, has_main);
-            for (res_alias, (ok_ty, err_ty)) in &self.res_types {
+            for (res_alias, (ok_ty, err_ty)) in &self.unit.res_types {
                 if self.type_skipped(res_alias) {
                     continue;
                 }
@@ -685,14 +281,13 @@ impl<'a> Emitter<'a> {
             out.push('\n');
         }
 
-        // Const section (global consts + global var array lits + local array lits)
+        // Const section (global consts + global var array lits + static literals)
         let mut const_lines = Vec::new();
         let mut init_stmts = Vec::new();
         for decl in &program.decls {
             match decl {
-                Decl::Const { name, value, .. } => {
+                Decl::Const { name, ty, value, .. } => {
                     let cname = mangle_pascal_ident(self.interner.resolve(*name));
-                    let ty = &self.checked.global_types[name];
                     if let Some(iv) = self.eval_const_i64(value) {
                         self.const_ints.insert(*name, iv);
                     }
@@ -702,10 +297,9 @@ impl<'a> Emitter<'a> {
                         ty.pascal_type(self.interner)
                     ));
                 }
-                Decl::Var { name, init, .. } => {
+                Decl::Var { name, ty, init, .. } => {
                     if let Some(init_expr) = init {
                         let vname = mangle_pascal_ident(self.interner.resolve(*name));
-                        let ty = &self.checked.global_types[name];
                         if matches!(init_expr, Expr::ArrayLit { .. }) {
                             let promoted = format!("_c_{vname}_0");
                             let val_str = self.emit_const_expr(init_expr);
@@ -723,33 +317,26 @@ impl<'a> Emitter<'a> {
                 _ => {}
             }
         }
-        for (decl_idx, decl) in program.decls.iter().enumerate() {
-            match decl {
-                Decl::Func(f) => {
-                    if let Some(body) = &f.body {
-                        self.collect_byte_strs_in_block(body, &mut const_lines);
-                        if f.generics.is_empty() {
-                            if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
-                                self.collect_local_array_consts(body, &FnKey::Free(fid), &mut const_lines);
-                            }
-                        }
+        for extra in &program.const_extras {
+            match extra {
+                ConstExtra::ByteStr { name, bytes } => {
+                    if !bytes.is_empty() {
+                        let elems: Vec<String> =
+                            bytes.iter().map(|b| b.to_string()).collect();
+                        const_lines.push(format!(
+                            "  {name}: array[0..{}] of Byte = ({});",
+                            bytes.len() - 1,
+                            elems.join(", ")
+                        ));
                     }
                 }
-                Decl::Struct(s) => {
-                    for m in &s.methods {
-                        if let Some(body) = &m.func.body {
-                            self.collect_byte_strs_in_block(body, &mut const_lines);
-                        }
-                    }
+                ConstExtra::LocalArray { name, ty, expr } => {
+                    let val_str = self.emit_const_expr(expr);
+                    const_lines.push(format!(
+                        "  {name}: {} = {val_str};",
+                        ty.pascal_type(self.interner)
+                    ));
                 }
-                Decl::Extension(ext) => {
-                    for m in &ext.methods {
-                        if let Some(body) = &m.func.body {
-                            self.collect_byte_strs_in_block(body, &mut const_lines);
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         if !const_lines.is_empty() {
@@ -764,10 +351,9 @@ impl<'a> Emitter<'a> {
         // Global var section
         let mut var_lines = Vec::new();
         for decl in &program.decls {
-            if let Decl::Var { name, .. } = decl {
+            if let Decl::Var { name, ty, align, .. } = decl {
                 let vname = mangle_pascal_ident(self.interner.resolve(*name));
-                let ty = &self.checked.global_types[name];
-                if let Some(&al) = self.checked.align_attrs.get(name) {
+                if let Some(al) = align {
                     var_lines.push(format!("  {{$PUSH}}{{$CODEALIGN VARMIN={al}}}"));
                     var_lines.push(format!("  {vname}: {};", ty.pascal_type(self.interner)));
                     var_lines.push("  {$POP}".to_string());
@@ -787,26 +373,24 @@ impl<'a> Emitter<'a> {
 
         // Extern declarations
         let mut had_extern = false;
-        for (decl_idx, decl) in program.decls.iter().enumerate() {
-            if matches!(decl, Decl::Func(_)) {
-                if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
-                    if let Some(ext) = self.checked.externs.get(&fid) {
-                        let header = self.emit_func_header(fid, false);
-                        if let Some(ref lib) = ext.lib {
-                            let _ = writeln!(
-                                out,
-                                "{header}; {}; external '{lib}' name '{}';",
-                                ext.cc, ext.sym_name
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "{header}; {}; external name '{}';",
-                                ext.cc, ext.sym_name
-                            );
-                        }
-                        had_extern = true;
+        for decl in program.decls.iter() {
+            if let Decl::Func(f) = decl {
+                if let Some(ext) = &f.extern_info {
+                    let header = self.emit_func_header(f, false);
+                    if let Some(ref lib) = ext.lib {
+                        let _ = writeln!(
+                            out,
+                            "{header}; {}; external '{lib}' name '{}';",
+                            ext.cc, ext.sym_name
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{header}; {}; external name '{}';",
+                            ext.cc, ext.sym_name
+                        );
                     }
+                    had_extern = true;
                 }
             }
         }
@@ -827,20 +411,20 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            for (decl_idx, decl) in program.decls.iter().enumerate() {
+            for decl in program.decls.iter() {
                 if let Decl::Func(f) = decl {
                     if !is_visible_in_iface(f.name) {
                         continue;
                     }
-                    if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
-                        if self.checked.externs.contains_key(&fid) {
+                    if let Some(fid) = f.func_id {
+                        if f.extern_info.is_some() {
                             continue;
                         }
                         if f.generics.is_empty() {
-                            let _ = writeln!(out, "{};", self.emit_func_header(fid, false));
+                            let _ = writeln!(out, "{};", self.emit_func_header(f, false));
                             emitted_proto = true;
                         } else {
-                            for inst in self.checked.mono_instances.iter().filter(|m| m.func_id == fid) {
+                            for inst in self.unit.mono_instances.iter().filter(|m| m.func_id == fid) {
                                 let _ = writeln!(out, "{};", self.emit_mono_header(inst, false));
                                 emitted_proto = true;
                             }
@@ -891,7 +475,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Optional constructors (_some, _none)
-        for (opt_alias, inner_ty) in &self.opt_types {
+        for (opt_alias, inner_ty) in &self.unit.opt_types {
             let inner_pas = inner_ty.pascal_type(self.interner);
             let _ = writeln!(
                 out,
@@ -910,11 +494,11 @@ impl<'a> Emitter<'a> {
         }
 
         // Result constructors (_ok, _err)
-        for (res_alias, (ok_ty, err_ty)) in &self.res_types {
+        for (res_alias, (ok_ty, err_ty)) in &self.unit.res_types {
             let ok_pas = ok_ty.pascal_type(self.interner);
             let err_pas = err_ty.pascal_type(self.interner);
             let ok_big = ok_ty
-                .size_of(&self.checked.structs, &self.checked.enums)
+                .size_of(&self.unit.struct_defs, &self.unit.enum_defs)
                 .map(|sz| sz > 64)
                 .unwrap_or(false);
             let ok_pref = if ok_big { "const " } else { "" };
@@ -939,7 +523,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Span helpers (_make, _sub, _from_arena)
-        for (span_alias, elem_ty) in &self.span_types {
+        for (span_alias, elem_ty) in &self.unit.span_types {
             let ptr_alias = Type::Ptr(Box::new(elem_ty.clone())).pascal_type(self.interner);
             let elem_pas = elem_ty.pascal_type(self.interner);
             let _ = writeln!(
@@ -985,7 +569,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Dynamic array helpers (_push, _span)
-        for (da_alias, elem_ty) in &self.dyn_arr_types {
+        for (da_alias, elem_ty) in &self.unit.dyn_arr_types {
             let elem_pas = elem_ty.pascal_type(self.interner);
             let _ = writeln!(
                 out,
@@ -996,7 +580,7 @@ impl<'a> Emitter<'a> {
 
             let span_ty = Type::Span(Box::new(elem_ty.clone()));
             let span_alias = span_ty.pascal_type(self.interner);
-            if self.span_types.contains_key(&span_alias) {
+            if self.unit.span_types.contains_key(&span_alias) {
                 let _ = writeln!(
                     out,
                     "function {da_alias}_span(const a: {da_alias}): {span_alias}; inline;"
@@ -1009,7 +593,7 @@ impl<'a> Emitter<'a> {
         }
 
         // min / max / clamp helpers
-        for (code, ty) in &self.minmax_types {
+        for (code, ty) in &self.unit.minmax_types {
             let pas = ty.pascal_type(self.interner);
             let _ = writeln!(out, "function s2p_min_{code}(a: {pas}; b: {pas}): {pas}; inline;");
             out.push_str("begin\n  if a < b then Result := a else Result := b;\nend;\n\n");
@@ -1023,7 +607,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Hoisted pure fn literals (_fn_0, ...)
-        for fl in &self.checked.fn_lits {
+        for fl in &self.unit.fn_lits {
             let params_str = self.format_params(&fl.params);
             let header = if fl.ret == Type::Unit {
                 format!("procedure {}{params_str}", fl.name)
@@ -1034,8 +618,7 @@ impl<'a> Emitter<'a> {
                     fl.ret.pascal_type(self.interner)
                 )
             };
-            let key = FnKey::FnLit(fl.id);
-            out.push_str(&self.emit_fn_body(&header, key, None, fl.is_realtime, &fl.ret, &fl.body));
+            out.push_str(&self.emit_fn_body(&header, None, fl.is_realtime, &fl.ret, &fl.body));
             out.push('\n');
         }
 
@@ -1044,9 +627,8 @@ impl<'a> Emitter<'a> {
         for (decl_idx, decl) in program.decls.iter().enumerate() {
             if let Decl::Func(f) = decl {
                 if f.generics.is_empty() && f.body.is_some() {
-                    if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
-                        let mname = self.checked.func_sigs[fid].mangled_name.clone();
-                        name_to_decl.insert(mname, (fid, decl_idx));
+                    if let Some(fid) = f.func_id {
+                        name_to_decl.insert(f.mangled_name.clone(), (fid, decl_idx));
                     }
                 }
             }
@@ -1056,14 +638,12 @@ impl<'a> Emitter<'a> {
             match decl {
                 Decl::Func(f) => {
                     if let Some(body) = &f.body {
-                        for ((lo, hi), target) in &self.checked.call_targets {
-                            if *lo >= body.span.lo && *hi <= body.span.hi {
-                                if let CallTarget::Free { mangled_name, .. } = target {
-                                    if let Some(&(target_fid, target_idx)) = name_to_decl.get(mangled_name) {
-                                        if target_idx > decl_idx {
-                                            needs_forward.insert(target_fid);
-                                        }
-                                    }
+                        let mut targets = Vec::new();
+                        collect_block_free_targets(body, &mut targets);
+                        for mangled_name in targets {
+                            if let Some(&(target_fid, target_idx)) = name_to_decl.get(&mangled_name) {
+                                if target_idx > decl_idx {
+                                    needs_forward.insert(target_fid);
                                 }
                             }
                         }
@@ -1071,14 +651,12 @@ impl<'a> Emitter<'a> {
                 }
                 Decl::Struct(s) => {
                     for m in &s.methods {
-                        if let Some(body) = &m.func.body {
-                            for ((lo, hi), target) in &self.checked.call_targets {
-                                if *lo >= body.span.lo && *hi <= body.span.hi {
-                                    if let CallTarget::Free { mangled_name, .. } = target {
-                                        if let Some(&(target_fid, _)) = name_to_decl.get(mangled_name) {
-                                            needs_forward.insert(target_fid);
-                                        }
-                                    }
+                        if let Some(body) = &m.body {
+                            let mut targets = Vec::new();
+                            collect_block_free_targets(body, &mut targets);
+                            for mangled_name in targets {
+                                if let Some(&(target_fid, _)) = name_to_decl.get(&mangled_name) {
+                                    needs_forward.insert(target_fid);
                                 }
                             }
                         }
@@ -1086,14 +664,12 @@ impl<'a> Emitter<'a> {
                 }
                 Decl::Extension(ext) => {
                     for m in &ext.methods {
-                        if let Some(body) = &m.func.body {
-                            for ((lo, hi), target) in &self.checked.call_targets {
-                                if *lo >= body.span.lo && *hi <= body.span.hi {
-                                    if let CallTarget::Free { mangled_name, .. } = target {
-                                        if let Some(&(target_fid, _)) = name_to_decl.get(mangled_name) {
-                                            needs_forward.insert(target_fid);
-                                        }
-                                    }
+                        if let Some(body) = &m.body {
+                            let mut targets = Vec::new();
+                            collect_block_free_targets(body, &mut targets);
+                            for mangled_name in targets {
+                                if let Some(&(target_fid, _)) = name_to_decl.get(&mangled_name) {
+                                    needs_forward.insert(target_fid);
                                 }
                             }
                         }
@@ -1104,13 +680,13 @@ impl<'a> Emitter<'a> {
         }
         if !needs_forward.is_empty() {
             let mut emitted_any = false;
-            for (decl_idx, decl) in program.decls.iter().enumerate() {
+            for decl in program.decls.iter() {
                 if let Decl::Func(f) = decl {
-                    if let Some(&fid) = self.checked.func_decl_indices.get(&decl_idx) {
+                    if let Some(fid) = f.func_id {
                         if needs_forward.contains(&fid)
                             && (has_main || !is_visible_in_iface(f.name))
                         {
-                            let _ = writeln!(out, "{}; forward;", self.emit_func_header(fid, true));
+                            let _ = writeln!(out, "{}; forward;", self.emit_func_header(f, true));
                             emitted_any = true;
                         }
                     }
@@ -1131,7 +707,7 @@ impl<'a> Emitter<'a> {
         self.emit_struct_mono_ctors(&mut out);
         for decl in &program.decls {
             if let Decl::Enum(e) = decl {
-                if self.checked.enums[&e.name].has_payload {
+                if self.unit.enum_defs[&e.name].has_payload {
                     self.emit_enum_ctors(e, &mut out);
                 }
             }
@@ -1140,14 +716,11 @@ impl<'a> Emitter<'a> {
         // Extension methods (free functions)
         for decl in &program.decls {
             if let Decl::Extension(ext) = decl {
-                if let TypeExpr::Named { path, .. } = &ext.target {
-                    if path.len() == 1 {
-                        let target_ty = Type::Struct(path[0]);
-                        for m in &ext.methods {
-                            if let Some(body) = &m.func.body {
-                                out.push_str(&self.emit_ext_method(&target_ty, m, body));
-                                out.push('\n');
-                            }
+                if let Some(target_ty) = &ext.target_ty {
+                    for m in &ext.methods {
+                        if m.body.is_some() {
+                            out.push_str(&self.emit_ext_method(target_ty, m));
+                            out.push('\n');
                         }
                     }
                 }
@@ -1155,7 +728,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Bitcast helpers
-        for (dst, src) in &self.checked.bitcasts {
+        for (dst, src) in &self.unit.bitcasts {
             let dst_code = dst.mangle_code(self.interner);
             let src_code = src.mangle_code(self.interner);
             let dst_pas = dst.pascal_type(self.interner);
@@ -1174,20 +747,12 @@ impl<'a> Emitter<'a> {
         // Struct methods
         for decl in &program.decls {
             if let Decl::Struct(s) = decl {
-                // Const-generic templates have no direct Pascal type; their
-                // methods are emitted per monomorphization below.
-                let is_const_generic = self
-                    .checked
-                    .structs
-                    .get(&s.name)
-                    .map(|d| !d.const_params.is_empty())
-                    .unwrap_or(false);
-                if is_const_generic {
+                if s.is_const_generic {
                     continue;
                 }
                 for m in &s.methods {
-                    if let Some(body) = &m.func.body {
-                        out.push_str(&self.emit_method(s.name, m, body));
+                    if m.body.is_some() {
+                        out.push_str(&self.emit_method(s.name, m));
                         out.push('\n');
                     }
                 }
@@ -1195,20 +760,10 @@ impl<'a> Emitter<'a> {
         }
 
         // Monomorphized const-generic struct methods
-        for inst in &self.checked.mono_method_instances {
-            for decl in &program.decls {
-                if let Decl::Struct(s) = decl {
-                    if s.name == inst.base {
-                        for m in &s.methods {
-                            if m.func.name == inst.method {
-                                if let Some(body) = &m.func.body {
-                                    out.push_str(&self.emit_mono_method(inst, m, body));
-                                    out.push('\n');
-                                }
-                            }
-                        }
-                    }
-                }
+        for inst in &self.unit.mono_method_instances {
+            if inst.body.is_some() {
+                out.push_str(&self.emit_mono_method(inst));
+                out.push('\n');
             }
         }
 
@@ -1218,7 +773,7 @@ impl<'a> Emitter<'a> {
             if let Decl::Struct(s) = decl {
                 let sname = self.interner.resolve(s.name);
                 for &isym in &s.ifaces {
-                    if let Some(idef) = self.checked.interfaces.get(&isym) {
+                    if let Some(idef) = self.unit.interface_defs.get(&isym) {
                         let iname = self.interner.resolve(isym);
                         let mut field_inits = Vec::new();
                         for im in &idef.methods {
@@ -1292,18 +847,20 @@ impl<'a> Emitter<'a> {
         }
 
         // Functions & monomorphized instances in source declaration order
-        for (decl_idx, decl) in program.decls.iter().enumerate() {
+        for decl in program.decls.iter() {
             if let Decl::Func(f) = decl {
-                if let (Some(&fid), Some(body)) =
-                    (self.checked.func_decl_indices.get(&decl_idx), &f.body)
-                {
+                if let Some(fid) = f.func_id {
                     if f.generics.is_empty() {
-                        out.push_str(&self.emit_func(fid, body));
-                        out.push('\n');
-                    } else {
-                        for inst in self.checked.mono_instances.iter().filter(|m| m.func_id == fid) {
-                            out.push_str(&self.emit_mono_func(inst, body));
+                        if let Some(body) = &f.body {
+                            out.push_str(&self.emit_func(f, body));
                             out.push('\n');
+                        }
+                    } else {
+                        for inst in self.unit.mono_instances.iter().filter(|m| m.func_id == fid) {
+                            if let Some(body) = &inst.body {
+                                out.push_str(&self.emit_mono_func(inst, body));
+                                out.push('\n');
+                            }
                         }
                     }
                 }
@@ -1311,9 +868,8 @@ impl<'a> Emitter<'a> {
         }
 
         // Exports section
-        for (fid, exp) in &self.checked.exports {
-            let fname = &self.checked.func_sigs[*fid].mangled_name;
-            let _ = writeln!(out, "exports {fname} name '{}';\n", exp.export_name);
+        for exp in &self.unit.exports {
+            let _ = writeln!(out, "exports {} name '{}';\n", exp.mangled_name, exp.export_name);
         }
 
         if has_main {
@@ -1363,7 +919,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_interface_type(&self, i: &InterfaceDecl, out: &mut String) {
-        let idef = &self.checked.interfaces[&i.name];
+        let idef = &self.unit.interface_defs[&i.name];
         let iname = self.interner.resolve(i.name);
         let _ = writeln!(out, "  TVTable_{iname} = record");
         for im in &idef.methods {
@@ -1388,7 +944,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_enum_type(&self, e: &EnumDecl, out: &mut String) {
-        let edef = &self.checked.enums[&e.name];
+        let edef = &self.unit.enum_defs[&e.name];
         let ename = self.interner.resolve(e.name);
         let case_names: Vec<String> = edef
             .cases
@@ -1428,10 +984,10 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_mono_types(&self, out: &mut String, only_visible: bool, has_main: bool) {
-        for mono in &self.checked.struct_monos {
+        for mono in &self.unit.struct_monos {
             let visible = has_main
                 || !self.opts.use_visibility
-                || self.checked.pub_names.contains(&mono.base);
+                || mono.is_pub;
             if visible != only_visible {
                 continue;
             }
@@ -1440,7 +996,7 @@ impl<'a> Emitter<'a> {
                 let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
                 let _ = writeln!(out, "      {fname}: {};", fty.pascal_type(self.interner));
             }
-            for inst in &self.checked.mono_method_instances {
+            for inst in &self.unit.mono_method_instances {
                 if inst.pascal_type == mono.pascal_name {
                     let mname = mangle_pascal_ident(self.interner.resolve(inst.method));
                     let params_str = self.format_params(&inst.params);
@@ -1461,14 +1017,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_mono_ctors(&self, out: &mut String) {
-        for mono in &self.checked.struct_monos {
+        for mono in &self.unit.struct_monos {
             let params: Vec<String> = mono
                 .fields
                 .iter()
                 .map(|(fsym, fty)| {
                     let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
                     let is_big = fty
-                        .size_of(&self.checked.structs, &self.checked.enums)
+                        .size_of(&self.unit.struct_defs, &self.unit.enum_defs)
                         .map(|sz| sz > 64)
                         .unwrap_or(false);
                     let prefix = if is_big { "const " } else { "" };
@@ -1494,27 +1050,25 @@ impl<'a> Emitter<'a> {
     fn emit_struct_type(&self, s: &StructDecl, out: &mut String) {
         // Const-generic templates have no direct Pascal type; each
         // monomorphization is emitted separately (emit_struct_mono_types).
-        if s.generics.iter().any(|g| g.is_const) {
+        if s.is_const_generic {
             return;
         }
-        let sdef = &self.checked.structs[&s.name];
         let sname = self.interner.resolve(s.name);
         let _ = writeln!(out, "  T{sname} = record");
-        for (fsym, fty) in &sdef.fields {
+        for (fsym, fty) in &s.fields {
             let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
             let _ = writeln!(out, "      {fname}: {};", fty.pascal_type(self.interner));
         }
         for m in &s.methods {
-            let msig = &sdef.methods[&m.func.name];
-            let mname = mangle_pascal_ident(self.interner.resolve(m.func.name));
-            let params_str = self.format_params(&msig.params);
-            if msig.ret == Type::Unit {
+            let mname = mangle_pascal_ident(self.interner.resolve(m.name));
+            let params_str = self.format_params(&m.params);
+            if m.ret == Type::Unit {
                 let _ = writeln!(out, "      procedure {mname}{params_str};");
             } else {
                 let _ = writeln!(
                     out,
                     "      function {mname}{params_str}: {};",
-                    msig.ret.pascal_type(self.interner)
+                    m.ret.pascal_type(self.interner)
                 );
             }
         }
@@ -1523,15 +1077,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_ctor_header(&self, s: &StructDecl, include_inline: bool) -> String {
-        let sdef = &self.checked.structs[&s.name];
         let sname = self.interner.resolve(s.name);
-        let params: Vec<String> = sdef
+        let params: Vec<String> = s
             .fields
             .iter()
             .map(|(fsym, fty)| {
                 let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
                 let is_big = fty
-                    .size_of(&self.checked.structs, &self.checked.enums)
+                    .size_of(&self.unit.struct_defs, &self.unit.enum_defs)
                     .map(|sz| sz > 64)
                     .unwrap_or(false);
                 let prefix = if is_big { "const " } else { "" };
@@ -1546,13 +1099,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_struct_ctor(&self, s: &StructDecl, out: &mut String) {
-        if s.generics.iter().any(|g| g.is_const) {
+        if s.is_const_generic {
             return;
         }
-        let sdef = &self.checked.structs[&s.name];
         let _ = writeln!(out, "{};", self.emit_struct_ctor_header(s, true));
         out.push_str("begin\n");
-        for (fsym, _) in &sdef.fields {
+        for (fsym, _) in &s.fields {
             let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
             let _ = writeln!(out, "  Result.{fname} := {fname};");
         }
@@ -1560,9 +1112,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_enum_ctors(&self, e: &EnumDecl, out: &mut String) {
-        let edef = &self.checked.enums[&e.name];
         let ename = self.interner.resolve(e.name);
-        for (csym, payload) in &edef.cases {
+        for (csym, payload) in &e.cases {
             let cname = self.interner.resolve(*csym);
             let tag = enum_case_pascal_name(ename, cname);
             if payload.is_empty() {
@@ -1679,41 +1230,37 @@ impl<'a> Emitter<'a> {
         format!("({})", parts.join("; "))
     }
 
-    fn emit_func_header(&self, fid: FuncId, include_inline: bool) -> String {
-        let sig = &self.checked.func_sigs[fid];
-        let params_str = self.format_params(&sig.params);
-        let inline_suffix = if include_inline && sig.is_inline {
+    fn emit_func_header(&self, f: &FuncDecl, include_inline: bool) -> String {
+        let params_str = self.format_params(&f.params);
+        let inline_suffix = if include_inline && f.is_inline {
             "; inline"
         } else {
             ""
         };
-        let cc_suffix = self
-            .checked
-            .exports
-            .iter()
-            .find(|(id, _)| *id == fid)
-            .map(|(_, exp)| format!("; {}", exp.cc))
+        let cc_suffix = f
+            .export_cc
+            .as_ref()
+            .map(|cc| format!("; {cc}"))
             .unwrap_or_default();
-        if sig.ret == Type::Unit {
+        if f.ret == Type::Unit {
             format!(
                 "procedure {}{params_str}{cc_suffix}{inline_suffix}",
-                sig.mangled_name
+                f.mangled_name
             )
         } else {
             format!(
                 "function {}{params_str}: {}{cc_suffix}{inline_suffix}",
-                sig.mangled_name,
-                sig.ret.pascal_type(self.interner)
+                f.mangled_name,
+                f.ret.pascal_type(self.interner)
             )
         }
     }
 
-    fn emit_ext_method(&self, target_ty: &Type, m: &MethodDecl, body: &Block) -> String {
-        let esig = &self.checked.ext_methods[&(target_ty.clone(), m.func.name)];
-        let self_prefix = if esig.is_mutating { "var" } else { "const" };
+    fn emit_ext_method(&self, target_ty: &Type, m: &ExtMethodDecl) -> String {
+        let self_prefix = if m.is_mutating { "var" } else { "const" };
         let target_pas = target_ty.pascal_type(self.interner);
         let mut all_params = vec![format!("{self_prefix} self: {target_pas}")];
-        for (pname, passing, pty) in &esig.params {
+        for (pname, passing, pty) in &m.params {
             let prefix = match passing {
                 Passing::Value => "",
                 Passing::Const => "const ",
@@ -1726,22 +1273,22 @@ impl<'a> Emitter<'a> {
             ));
         }
         let params_str = format!("({})", all_params.join("; "));
-        let inline_suffix = if esig.is_inline { "; inline" } else { "" };
-        let header = if esig.ret == Type::Unit {
-            format!("procedure {}{params_str}{inline_suffix}", esig.mangled_name)
+        let inline_suffix = if m.is_inline { "; inline" } else { "" };
+        let header = if m.ret == Type::Unit {
+            format!("procedure {}{params_str}{inline_suffix}", m.mangled_name)
         } else {
             format!(
                 "function {}{params_str}: {}{inline_suffix}",
-                esig.mangled_name,
-                esig.ret.pascal_type(self.interner)
+                m.mangled_name,
+                m.ret.pascal_type(self.interner)
             )
         };
-        let key = FnKey::ExtMethod(target_ty.clone(), m.func.name);
         let st_sym = match target_ty {
             Type::Struct(s) => Some(*s),
             _ => None,
         };
-        self.emit_fn_body_ext(&header, key, st_sym, true, esig.is_realtime, &esig.ret, body, HashMap::new())
+        let body = m.body.as_ref().unwrap();
+        self.emit_fn_body_ext(&header, st_sym, true, m.is_realtime, &m.ret, body, HashMap::new())
     }
 
     fn emit_mono_header(&self, inst: &MonoInstance, include_inline: bool) -> String {
@@ -1762,32 +1309,24 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_method(&self, struct_sym: Sym, m: &MethodDecl, body: &Block) -> String {
+    fn emit_method(&self, struct_sym: Sym, m: &MethodDecl) -> String {
         let sname = self.interner.resolve(struct_sym);
-        let msig = &self.checked.structs[&struct_sym].methods[&m.func.name];
-        let mname = mangle_pascal_ident(self.interner.resolve(m.func.name));
-        let params_str = self.format_params(&msig.params);
-        let inline_suffix = if msig.is_inline { "; inline" } else { "" };
-        let header = if msig.ret == Type::Unit {
+        let mname = mangle_pascal_ident(self.interner.resolve(m.name));
+        let params_str = self.format_params(&m.params);
+        let inline_suffix = if m.is_inline { "; inline" } else { "" };
+        let header = if m.ret == Type::Unit {
             format!("procedure T{sname}.{mname}{params_str}{inline_suffix}")
         } else {
             format!(
                 "function T{sname}.{mname}{params_str}: {}{inline_suffix}",
-                msig.ret.pascal_type(self.interner)
+                m.ret.pascal_type(self.interner)
             )
         };
-        let key = FnKey::Method(struct_sym, m.func.name);
-        self.emit_fn_body(
-            &header,
-            key,
-            Some(struct_sym),
-            msig.is_realtime,
-            &msig.ret,
-            body,
-        )
+        let body = m.body.as_ref().unwrap();
+        self.emit_fn_body(&header, Some(struct_sym), m.is_realtime, &m.ret, body)
     }
 
-    fn emit_mono_method(&self, inst: &MonoMethodInstance, _m: &MethodDecl, body: &Block) -> String {
+    fn emit_mono_method(&self, inst: &MonoMethodInstance) -> String {
         let mname = mangle_pascal_ident(self.interner.resolve(inst.method));
         let params_str = self.format_params(&inst.params);
         let inline_suffix = if inst.is_inline { "; inline" } else { "" };
@@ -1801,86 +1340,60 @@ impl<'a> Emitter<'a> {
                 inst.ret.pascal_type(self.interner)
             )
         };
-        let key = FnKey::MonoMethod {
-            base: inst.base,
-            method: inst.method,
-            args: inst.const_args.clone(),
-        };
-        let mut const_subst: HashMap<Sym, String> = HashMap::new();
-        if let Some(def) = self.checked.structs.get(&inst.base) {
-            for (pname, v) in def.const_params.iter().zip(inst.const_args.iter()) {
-                const_subst.insert(*pname, v.to_string());
-            }
-        }
+        let body = inst.body.as_ref().unwrap();
         self.emit_fn_body_subst(
             &header,
-            key,
             Some(inst.base),
             inst.is_realtime,
             &inst.ret,
             body,
-            const_subst,
+            inst.const_subst.clone(),
         )
     }
 
-    fn emit_func(&self, fid: FuncId, body: &Block) -> String {
-        let sig = &self.checked.func_sigs[fid];
-        let header = self.emit_func_header(fid, true);
-        let key = FnKey::Free(fid);
-        self.emit_fn_body(&header, key, None, sig.is_realtime, &sig.ret, body)
+    fn emit_func(&self, f: &FuncDecl, body: &Block) -> String {
+        let header = self.emit_func_header(f, true);
+        self.emit_fn_body(&header, None, f.is_realtime, &f.ret, body)
     }
 
     fn emit_mono_func(&self, inst: &MonoInstance, body: &Block) -> String {
         let header = self.emit_mono_header(inst, true);
-        let key = FnKey::Mono(inst.func_id, inst.type_args.clone());
-        let mut const_subst: HashMap<Sym, String> = HashMap::new();
-        if let Some(sig) = self.checked.func_sigs.get(inst.func_id) {
-            for (gname, garg) in sig.gen_order.iter().zip(inst.type_args.iter()) {
-                if let Type::ConstValue(v) = garg {
-                    const_subst.insert(*gname, v.to_string());
-                }
-            }
-        }
         self.emit_fn_body_subst(
             &header,
-            key,
             None,
             inst.is_realtime,
             &inst.ret,
             body,
-            const_subst,
+            inst.const_subst.clone(),
         )
     }
 
     fn emit_fn_body(
         &self,
         header: &str,
-        fn_key: FnKey,
         struct_sym: Option<Sym>,
         is_realtime: bool,
         ret_ty: &Type,
         body: &Block,
     ) -> String {
-        self.emit_fn_body_subst(header, fn_key, struct_sym, is_realtime, ret_ty, body, HashMap::new())
+        self.emit_fn_body_subst(header, struct_sym, is_realtime, ret_ty, body, HashMap::new())
     }
 
     fn emit_fn_body_subst(
         &self,
         header: &str,
-        fn_key: FnKey,
         struct_sym: Option<Sym>,
         is_realtime: bool,
         ret_ty: &Type,
         body: &Block,
         initial_subst: HashMap<Sym, String>,
     ) -> String {
-        self.emit_fn_body_ext(header, fn_key, struct_sym, false, is_realtime, ret_ty, body, initial_subst)
+        self.emit_fn_body_ext(header, struct_sym, false, is_realtime, ret_ty, body, initial_subst)
     }
 
     fn emit_fn_body_ext(
         &self,
         header: &str,
-        fn_key: FnKey,
         struct_sym: Option<Sym>,
         is_ext_method: bool,
         is_realtime: bool,
@@ -1890,7 +1403,6 @@ impl<'a> Emitter<'a> {
     ) -> String {
         let mut fe = FnEmitter {
             emitter: self,
-            fn_key,
             struct_sym,
             is_ext_method,
             is_realtime,
@@ -1933,47 +1445,13 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    fn expr_type(&self, span: Span) -> Type {
-        self.checked
-            .expr_types
-            .get(&(span.lo, span.hi))
-            .cloned()
-            .unwrap_or(Type::Error)
-    }
-
     fn is_rt_call(&self, expr: &Expr) -> bool {
-        if let Expr::Call { callee, span, .. } = expr {
-            if let Some(ct) = self.checked.call_targets.get(&(span.lo, span.hi)) {
-                return match ct {
-                    CallTarget::Free { is_realtime, .. }
-                    | CallTarget::DynMethod { is_realtime, .. }
-                    | CallTarget::ExtMethod { is_realtime, .. }
-                    | CallTarget::FnPtrCall { is_realtime } => *is_realtime,
-                    _ => false,
-                };
-            }
-            if let Expr::Member { base, name, .. } = callee.as_ref() {
-                if let Type::Struct(st) = self.expr_type(base.span()) {
-                    return self.checked.rt_funcs.contains(&FnKey::Method(st, *name));
-                }
-            }
-            if let Expr::Member { base, name, .. } = callee.as_ref() {
-                if let Type::StructMono { base: bst, args: cargs, .. } = self.expr_type(base.span()) {
-                    return self.checked.rt_funcs.contains(&FnKey::MonoMethod {
-                        base: bst,
-                        method: *name,
-                        args: cargs,
-                    });
-                }
-            }
-        }
-        false
+        expr.meta().is_rt_call
     }
 }
 
 struct FnEmitter<'a> {
     emitter: &'a Emitter<'a>,
-    fn_key: FnKey,
     struct_sym: Option<Sym>,
     is_ext_method: bool,
     is_realtime: bool,
@@ -1989,21 +1467,8 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
-    fn register_local(&mut self, sym: Sym, span: Span) -> String {
-        let ty = self
-            .emitter
-            .checked
-            .local_decl_types
-            .get(&(span.lo, span.hi))
-            .cloned()
-            .or_else(|| {
-                self.emitter
-                    .checked
-                    .local_types
-                    .get(&(self.fn_key.clone(), sym))
-                    .cloned()
-            })
-            .unwrap_or(Type::I32);
+    fn register_local(&mut self, sym: Sym, ty: &Type) -> String {
+        let ty = ty.clone();
         let base = mangle_pascal_ident(self.emitter.interner.resolve(sym));
         if !self.seen_locals.contains(&sym) {
             self.seen_locals.insert(sym);
@@ -2116,7 +1581,7 @@ impl<'a> FnEmitter<'a> {
 
     fn is_self_field(&self, sym: Sym) -> bool {
         if let Some(st) = self.struct_sym {
-            if let Some(def) = self.emitter.checked.structs.get(&st) {
+            if let Some(def) = self.emitter.unit.struct_defs.get(&st) {
                 return def.fields.iter().any(|(f, _)| *f == sym);
             }
         }
@@ -2130,7 +1595,7 @@ impl<'a> FnEmitter<'a> {
             let ind = Self::indent(depth);
             for arg in args {
                 let sp = arg.value.span();
-                if let Some(&(ssym, isym)) = self.emitter.checked.dyn_casts.get(&(sp.lo, sp.hi)) {
+                if let Some((ssym, isym)) = arg.value.meta().dyn_cast {
                     if let Expr::Cast { expr: inner, .. } = &arg.value {
                         if let Expr::Unary {
                             op: UnOp::Addr,
@@ -2158,8 +1623,8 @@ impl<'a> FnEmitter<'a> {
     fn emit_stmt(&mut self, stmt: &Stmt, depth: usize, is_tail: bool) {
         let ind = Self::indent(depth);
         match stmt {
-            Stmt::Let { name, init, span, .. } => {
-                let vname = self.register_local(*name, *span);
+            Stmt::Let { name, ty, init, .. } => {
+                let vname = self.register_local(*name, ty);
                 if let Some(e) = init {
                     let pre = self.pre_emit_dyn_args(e, depth);
                     let guard = !self.is_realtime && self.emitter.is_rt_call(e);
@@ -2172,20 +1637,6 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.body, "{ind}rt_leave;");
                     }
                 } else {
-                    let ty = self
-                        .emitter
-                        .checked
-                        .local_decl_types
-                        .get(&(span.lo, span.hi))
-                        .cloned()
-                        .or_else(|| {
-                            self.emitter
-                                .checked
-                                .local_types
-                                .get(&(self.fn_key.clone(), *name))
-                                .cloned()
-                        })
-                        .unwrap_or(Type::I32);
                     let _ = writeln!(
                         self.body,
                         "{ind}{vname} := Default({});",
@@ -2193,8 +1644,8 @@ impl<'a> FnEmitter<'a> {
                     );
                 }
             }
-            Stmt::Var { name, init, span, .. } => {
-                let vname = self.register_local(*name, *span);
+            Stmt::Var { name, ty, init, .. } => {
+                let vname = self.register_local(*name, ty);
                 if let Some(e) = init {
                     let pre = self.pre_emit_dyn_args(e, depth);
                     let guard = !self.is_realtime && self.emitter.is_rt_call(e);
@@ -2206,18 +1657,7 @@ impl<'a> FnEmitter<'a> {
                     if guard {
                         let _ = writeln!(self.body, "{ind}rt_leave;");
                     }
-                } else if let Some(Type::DynArray(_)) = self
-                    .emitter
-                    .checked
-                    .local_decl_types
-                    .get(&(span.lo, span.hi))
-                    .or_else(|| {
-                        self.emitter
-                            .checked
-                            .local_types
-                            .get(&(self.fn_key.clone(), *name))
-                    })
-                {
+                } else if let Type::DynArray(_) = ty {
                     let _ = writeln!(self.body, "{ind}{vname} := nil;");
                 }
             }
@@ -2229,7 +1669,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 let lhs_str = self.emit_expr(lhs, depth, &pre);
                 let rhs_str = self.emit_expr(rhs, depth, &pre);
-                let lhs_ty = self.emitter.expr_type(lhs.span());
+                let lhs_ty = lhs.ty().clone();
                 match op {
                     AssignOp::Assign => {
                         let _ = writeln!(self.body, "{ind}{lhs_str} := {rhs_str};");
@@ -2319,9 +1759,9 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.body, "{ind}end;");
             }
             Stmt::For {
-                var, iter, body, span, ..
+                var, ty, iter, body, ..
             } => {
-                let vname = self.register_local(*var, *span);
+                let vname = self.register_local(*var, ty);
                 if let Expr::Range {
                     start,
                     end,
@@ -2337,7 +1777,7 @@ impl<'a> FnEmitter<'a> {
                         let _ =
                             writeln!(self.body, "{ind}for {vname} := {lo_str} to {} do", value - 1);
                     } else {
-                        let hi_ty = self.emitter.expr_type(end.span());
+                        let hi_ty = end.ty().clone();
                         let hi_val = self.emit_expr(end, depth, &HashMap::new());
                         let tmp = self.get_temp(hi_ty);
                         let _ = writeln!(self.body, "{ind}{tmp} := {hi_val};");
@@ -2356,7 +1796,7 @@ impl<'a> FnEmitter<'a> {
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                let scr_ty = self.emitter.expr_type(scrutinee.span());
+                let scr_ty = scrutinee.ty().clone();
                 let scr_str = self.emit_expr(scrutinee, depth, &HashMap::new());
                 // Result<T, E> match: case r.IsOk of True: ... False: ... end;
                 if matches!(scr_ty, Type::Result { .. }) {
@@ -2444,7 +1884,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 let (enum_name, has_payload) = match &scr_ty {
                     Type::Enum(esym) => {
-                        let edef = &self.emitter.checked.enums[esym];
+                        let edef = &self.emitter.unit.enum_defs[esym];
                         (Some(self.emitter.interner.resolve(*esym)), edef.has_payload)
                     }
                     _ => (None, false),
@@ -2554,10 +1994,9 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_expr(&mut self, expr: &Expr, depth: usize, pre: &HashMap<(u32, u32), String>) -> String {
-        let sp = expr.span();
         let raw = self.emit_expr_inner(expr, depth, pre);
-        if let Some(inner_ty) = self.emitter.checked.implicit_wraps.get(&(sp.lo, sp.hi)) {
-            let opt_ty = Type::Optional(Box::new(inner_ty.clone()));
+        if let Some(inner_ty) = expr.meta().implicit_wrap.clone() {
+            let opt_ty = Type::Optional(Box::new(inner_ty));
             return format!("{}_some({raw})", opt_ty.pascal_type(self.emitter.interner));
         }
         raw
@@ -2573,7 +2012,7 @@ impl<'a> FnEmitter<'a> {
         if let Some(tmp) = pre.get(&(sp.lo, sp.hi)) {
             return tmp.clone();
         }
-        if let Some(cname) = self.emitter.local_array_consts.get(&(sp.lo, sp.hi)) {
+        if let Some(cname) = &expr.meta().local_const {
             return cname.clone();
         }
 
@@ -2584,8 +2023,8 @@ impl<'a> FnEmitter<'a> {
             Expr::Str { value, .. } => {
                 pascal_string_literal(self.emitter.interner.resolve(*value))
             }
-            Expr::ByteStr { span, .. } => {
-                if let Some((cname, blen)) = self.emitter.byte_str_consts.get(&(span.lo, span.hi)) {
+            Expr::ByteStr { .. } => {
+                if let Some((cname, blen)) = &expr.meta().byte_const {
                     if *blen == 0 {
                         "TSpan_u8_make(nil, 0)".to_string()
                     } else {
@@ -2610,7 +2049,7 @@ impl<'a> FnEmitter<'a> {
                         }
                         StrInterpPart::Expr { expr, spec } => {
                             let e_str = self.emit_expr(expr, depth, pre);
-                            let ety = self.emitter.expr_type(expr.span());
+                            let ety = expr.ty().clone();
                             let formatted = if let Some(sp_sym) = spec {
                                 let sp = self.emitter.interner.resolve(*sp_sym);
                                 if sp.starts_with('.') && sp.ends_with('f') {
@@ -2647,9 +2086,9 @@ impl<'a> FnEmitter<'a> {
                     format!("({})", chunks.join(" + "))
                 }
             }
-            Expr::Ident { name, span } => {
+            Expr::Ident { name, .. } => {
                 if self.emitter.interner.resolve(*name) == "none" {
-                    let ty = self.emitter.expr_type(*span);
+                    let ty = expr.ty().clone();
                     return format!("{}_none", ty.pascal_type(self.emitter.interner));
                 }
                 if let Some(rep) = self.subst.get(name) {
@@ -2675,14 +2114,14 @@ impl<'a> FnEmitter<'a> {
                     UnOp::Addr => s,
                 }
             }
-            Expr::Binary { op, lhs, rhs, span } => {
-                let ty = self.emitter.expr_type(*span);
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let ty = expr.ty().clone();
                 if *op == BinOp::Mod {
                     let ind = Self::indent(depth);
-                    let tmp_l = self.get_temp(self.emitter.expr_type(lhs.span()));
+                    let tmp_l = self.get_temp(lhs.ty().clone());
                     let l_str = self.emit_expr(lhs, depth, pre);
                     let _ = writeln!(self.body, "{ind}{tmp_l} := {l_str};");
-                    let rhs_ty = self.emitter.expr_type(rhs.span());
+                    let rhs_ty = rhs.ty().clone();
                     let tmp_r = self.get_temp(rhs_ty.clone());
                     let r_str = self.emit_expr(rhs, depth, pre);
                     let _ = writeln!(self.body, "{ind}{tmp_r} := {r_str};");
@@ -2693,8 +2132,8 @@ impl<'a> FnEmitter<'a> {
                     return format!("{tmp_l} mod {tmp_r}");
                 }
                 if *op == BinOp::Coalesce {
-                    let opt_ty = self.emitter.expr_type(lhs.span());
-                    let inner_ty = self.emitter.expr_type(*span);
+                    let opt_ty = lhs.ty().clone();
+                    let inner_ty = expr.ty().clone();
                     let ind = Self::indent(depth);
                     let guard = !self.is_realtime && self.emitter.is_rt_call(lhs);
                     let tmp_opt = self.get_temp(opt_ty);
@@ -2716,7 +2155,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 if matches!(op, BinOp::Shl | BinOp::Shr) {
                     let ind = Self::indent(depth);
-                    let lhs_ty = self.emitter.expr_type(lhs.span());
+                    let lhs_ty = lhs.ty().clone();
                     let width = match lhs_ty {
                         Type::I8 | Type::U8 => 8,
                         Type::I16 | Type::U16 => 16,
@@ -2726,7 +2165,7 @@ impl<'a> FnEmitter<'a> {
                     let tmp_l = self.get_temp(lhs_ty);
                     let l_str = self.emit_expr(lhs, depth, pre);
                     let _ = writeln!(self.body, "{ind}{tmp_l} := {l_str};");
-                    let rhs_ty = self.emitter.expr_type(rhs.span());
+                    let rhs_ty = rhs.ty().clone();
                     let tmp_r = self.get_temp(rhs_ty.clone());
                     let r_str = self.emit_expr(rhs, depth, pre);
                     let _ = writeln!(self.body, "{ind}{tmp_r} := {r_str};");
@@ -2786,10 +2225,10 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Expr::Call {
-                callee, args, span, ..
+                callee, args, ..
             } => {
                 // 0. Check resolved call target (overload / monomorphized / dyn method)
-                if let Some(target) = self.emitter.checked.call_targets.get(&(span.lo, span.hi)) {
+                if let Some(target) = expr.meta().call_target.as_ref() {
                     match target {
                         CallTarget::Free { mangled_name, .. } => {
                             if args.is_empty() {
@@ -2850,10 +2289,10 @@ impl<'a> FnEmitter<'a> {
                         CallTarget::BuiltinIdiv => {
                             let ind = Self::indent(depth);
                             let tmp_a = self
-                                .get_temp(self.emitter.expr_type(args[0].value.span()));
+                                .get_temp(args[0].value.ty().clone());
                             let a = self.emit_expr(&args[0].value, depth, pre);
                             let _ = writeln!(self.body, "{ind}{tmp_a} := {a};");
-                            let arg1_ty = self.emitter.expr_type(args[1].value.span());
+                            let arg1_ty = args[1].value.ty().clone();
                             let tmp_b = self.get_temp(arg1_ty.clone());
                             let b = self.emit_expr(&args[1].value, depth, pre);
                             let _ = writeln!(self.body, "{ind}{tmp_b} := {b};");
@@ -3030,7 +2469,7 @@ impl<'a> FnEmitter<'a> {
                             }
                         }
                         CallTarget::BuiltinMin => {
-                            let ty = self.emitter.expr_type(*span);
+                            let ty = expr.ty().clone();
                             let a = self.emit_expr(&args[0].value, depth, pre);
                             let b = self.emit_expr(&args[1].value, depth, pre);
                             return format!(
@@ -3039,7 +2478,7 @@ impl<'a> FnEmitter<'a> {
                             );
                         }
                         CallTarget::BuiltinMax => {
-                            let ty = self.emitter.expr_type(*span);
+                            let ty = expr.ty().clone();
                             let a = self.emit_expr(&args[0].value, depth, pre);
                             let b = self.emit_expr(&args[1].value, depth, pre);
                             return format!(
@@ -3048,7 +2487,7 @@ impl<'a> FnEmitter<'a> {
                             );
                         }
                         CallTarget::BuiltinClamp => {
-                            let ty = self.emitter.expr_type(*span);
+                            let ty = expr.ty().clone();
                             let x = self.emit_expr(&args[0].value, depth, pre);
                             let lo = self.emit_expr(&args[1].value, depth, pre);
                             let hi = self.emit_expr(&args[2].value, depth, pre);
@@ -3088,7 +2527,7 @@ impl<'a> FnEmitter<'a> {
 
                 // 1. Struct literal constructor
                 if let Expr::Ident { name, .. } = callee.as_ref() {
-                    if let Some(sdef) = self.emitter.checked.structs.get(name) {
+                    if let Some(sdef) = self.emitter.unit.struct_defs.get(name) {
                         let sname = self.emitter.interner.resolve(*name);
                         let mut ordered = Vec::new();
                         for (fsym, _) in &sdef.fields {
@@ -3096,7 +2535,7 @@ impl<'a> FnEmitter<'a> {
                                 ordered.push(self.emit_expr(&arg.value, depth, pre));
                             }
                         }
-                        let ctor_ty = self.emitter.expr_type(*span);
+                        let ctor_ty = expr.ty().clone();
                         let ctor_name = match &ctor_ty {
                             Type::StructMono { .. } => ctor_ty.pascal_type(self.emitter.interner),
                             _ => format!("T{sname}"),
@@ -3107,7 +2546,7 @@ impl<'a> FnEmitter<'a> {
                 // 2. Enum payload constructor
                 if let Expr::Member { base, name, .. } = callee.as_ref() {
                     if let Expr::Ident { name: ename, .. } = base.as_ref() {
-                        if self.emitter.checked.enums.contains_key(ename) {
+                        if self.emitter.unit.enum_defs.contains_key(ename) {
                             let en = self.emitter.interner.resolve(*ename);
                             let cn = self.emitter.interner.resolve(*name);
                             let parts: Vec<String> = args
@@ -3133,13 +2572,13 @@ impl<'a> FnEmitter<'a> {
             Expr::Member { base, name, .. } => {
                 if let Expr::Ident { name: uname, .. } = base.as_ref() {
                     let unit_str = self.emitter.interner.resolve(*uname);
-                    if self.emitter.opts.imports.iter().any(|u| u == unit_str) {
+                    if self.emitter.unit.imports.iter().any(|u| u == unit_str) {
                         let m = mangle_pascal_ident(self.emitter.interner.resolve(*name));
                         return format!("{unit_str}.{m}");
                     }
                 }
                 if let Expr::Ident { name: ename, .. } = base.as_ref() {
-                    if let Some(edef) = self.emitter.checked.enums.get(ename) {
+                    if let Some(edef) = self.emitter.unit.enum_defs.get(ename) {
                         let en = self.emitter.interner.resolve(*ename);
                         let cn = self.emitter.interner.resolve(*name);
                         if edef.has_payload {
@@ -3149,7 +2588,7 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                 }
-                let base_ty = self.emitter.expr_type(base.span());
+                let base_ty = base.ty().clone();
                 let mname_raw = self.emitter.interner.resolve(*name);
                 if mname_raw == "len" {
                     let b = self.emit_expr(base, depth, pre);
@@ -3169,7 +2608,7 @@ impl<'a> FnEmitter<'a> {
                 format!("{b}.{n}")
             }
             Expr::Index { base, index, .. } => {
-                let base_ty = self.emitter.expr_type(base.span());
+                let base_ty = base.ty().clone();
                 let b = self.emit_expr(base, depth, pre);
                 if let Expr::Range { start, end, .. } = index.as_ref() {
                     let lo = self.emit_expr(start, depth, pre);
@@ -3210,13 +2649,13 @@ impl<'a> FnEmitter<'a> {
                     format!("{b}[{i}]")
                 }
             }
-            Expr::Cast { expr, span, .. } => {
-                if let Some(&(ssym, isym)) = self.emitter.checked.dyn_casts.get(&(span.lo, span.hi)) {
+            Expr::Cast { expr: inner_expr, .. } => {
+                if let Some((ssym, isym)) = expr.meta().dyn_cast {
                     if let Expr::Unary {
                         op: UnOp::Addr,
                         operand,
                         ..
-                    } = expr.as_ref()
+                    } = inner_expr.as_ref()
                     {
                         let sname = self.emitter.interner.resolve(ssym);
                         let iname = self.emitter.interner.resolve(isym);
@@ -3224,9 +2663,9 @@ impl<'a> FnEmitter<'a> {
                         return format!("TDyn{iname}_make(@VTable_T{sname}_{iname}, @{op_str})");
                     }
                 }
-                let dst = self.emitter.expr_type(*span);
-                let src = self.emitter.expr_type(expr.span());
-                let inner = self.emit_expr(expr, depth, pre);
+                let dst = expr.meta().ty.clone();
+                let src = inner_expr.ty().clone();
+                let inner = self.emit_expr(inner_expr, depth, pre);
                 if src.is_float() && dst.is_int() {
                     let ind = Self::indent(depth);
                     let tmp = self.get_temp(src.clone());
@@ -3248,7 +2687,7 @@ impl<'a> FnEmitter<'a> {
             }
             Expr::Propagate { operand, .. } => {
                 let ind = Self::indent(depth);
-                let operand_ty = self.emitter.expr_type(operand.span());
+                let operand_ty = operand.ty().clone();
                 let inner = self.emit_expr(operand, depth, pre);
                 let tmp = self.get_temp(operand_ty.clone());
                 let _ = writeln!(self.body, "{ind}{tmp} := {inner};");
@@ -3287,8 +2726,8 @@ impl<'a> FnEmitter<'a> {
                     _ => format!("{tmp}"),
                 }
             }
-            Expr::FnLit { span, .. } => {
-                let name = &self.emitter.checked.fn_lit_names[&(span.lo, span.hi)];
+            Expr::FnLit { .. } => {
+                let name = expr.meta().fn_lit_name.as_deref().unwrap_or("_fn_0");
                 format!("@{name}")
             }
             _ => "0".into(),
@@ -3348,6 +2787,100 @@ impl<'a> FnEmitter<'a> {
             Type::I16 => format!("SmallInt((LongInt({l}) {sym} LongInt({r})) and $FFFF)"),
             _ => format!("{l} {sym} {r}"),
         }
+    }
+}
+
+fn collect_block_free_targets(block: &Block, out: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        collect_stmt_free_targets(stmt, out);
+    }
+}
+
+fn collect_stmt_free_targets(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Let { init: Some(e), .. } | Stmt::Var { init: Some(e), .. } => {
+            collect_expr_free_targets(e, out);
+        }
+        Stmt::Assign { lhs, rhs, .. } => {
+            collect_expr_free_targets(lhs, out);
+            collect_expr_free_targets(rhs, out);
+        }
+        Stmt::Expr { expr, .. } => collect_expr_free_targets(expr, out),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_free_targets(cond, out);
+            collect_block_free_targets(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_stmt_free_targets(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_free_targets(cond, out);
+            collect_block_free_targets(body, out);
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_expr_free_targets(iter, out);
+            collect_block_free_targets(body, out);
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            collect_expr_free_targets(scrutinee, out);
+            for arm in arms {
+                collect_block_free_targets(&arm.body, out);
+            }
+        }
+        Stmt::Return { value: Some(e), .. } => collect_expr_free_targets(e, out),
+        Stmt::Block(b) | Stmt::Unsafe { body: b, .. } => collect_block_free_targets(b, out),
+        Stmt::Defer { expr, .. } => collect_expr_free_targets(expr, out),
+        _ => {}
+    }
+}
+
+fn collect_expr_free_targets(expr: &Expr, out: &mut Vec<String>) {
+    if let Some(CallTarget::Free { mangled_name, .. }) = &expr.meta().call_target {
+        out.push(mangled_name.clone());
+    }
+    match expr {
+        Expr::StrInterp { parts, .. } => {
+            for p in parts {
+                if let StrInterpPart::Expr { expr, .. } = p {
+                    collect_expr_free_targets(expr, out);
+                }
+            }
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::Unwrap { operand, .. }
+        | Expr::Propagate { operand, .. } => collect_expr_free_targets(operand, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_free_targets(lhs, out);
+            collect_expr_free_targets(rhs, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_expr_free_targets(callee, out);
+            for a in args {
+                collect_expr_free_targets(&a.value, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_expr_free_targets(base, out);
+            collect_expr_free_targets(index, out);
+        }
+        Expr::Member { base, .. } => collect_expr_free_targets(base, out),
+        Expr::Range { start, end, .. } => {
+            collect_expr_free_targets(start, out);
+            collect_expr_free_targets(end, out);
+        }
+        Expr::ArrayLit { elems, .. } => {
+            for e in elems {
+                collect_expr_free_targets(e, out);
+            }
+        }
+        Expr::FnLit { body, .. } => collect_block_free_targets(body, out),
+        _ => {}
     }
 }
 

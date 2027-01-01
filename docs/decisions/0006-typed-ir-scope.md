@@ -33,6 +33,27 @@ Phase 1에서 **typed HIR/MIR(이하 typed IR)**을 단계적으로 도입한다
 - effect/borrow 검사 로직의 IR 이전(당분간 타입체커에 유지).
 - 새로운 언어 기능(제네릭 타입 파라미터·클로저 등)은 Phase 1 기능 작업에서 다루며, IR 도입과 동시에 설계하지 않는다.
 
+## 진행 현황
+
+### Phase 1a 완료 (2027-01-01)
+
+- `src/ir.rs`: typed IR 데이터 모델 추가.
+  - `ir::Unit`이 선언·타입 정의·모노모픽 인스턴스·함수 리터럴·구조적 타입 별칭·정적 상수 목록을 소유한다.
+  - 각 `ir::Expr` 노드는 해소된 타입(`ExprMeta.ty`), 호출 대상(`call_target`), `@realtime` 호출 여부, `dyn` 캐스트, 암묵적 Optional 래핑, 로컬 배열/바이트 문자열 상수 참조를 직접 보관한다.
+  - 각 `ir::Stmt::Let`/`Var`/`For`는 지역 타입을 직접 보관해 방출기의 `local_types`/`local_decl_types` 이중 조회를 제거했다.
+  - `ir::MonoInstance`/`MonoMethodInstance`가 하향된 본문과 const 치환 맵을 직접 들고 있어 방출기가 AST 선언을 역검색하지 않는다.
+  - 구조적 타입 별칭 수집을 `src/lower.rs`의 `AliasCollector`로 이동하고 `ir::Unit::type_alias_names()`로 노출해 `emit`의 `collect_all_types`/`collect_array_type` 재수집을 제거했다.
+- `src/lower.rs`: AST + `CheckedProgram`을 한 번 하향하는 `lower()` 구현. 바이트 문자열/로컬 배열 상수 목록도 하향 시점에 IR에 고정한다.
+- `src/emit.rs`: `emit(&ir::Unit, &Interner, &EmitOptions)`로 포팅. `CheckedProgram`·span 키 맵·타입 재수집이 방출기에서 완전히 제거됐다. 기존 골든 출력은 바이트 단위로 유지된다.
+- `src/multiunit.rs`/`src/lib.rs`: 유닛별로 한 번 `lower()`한 뒤 `type_alias_names()`와 `emit_with_options()`에 동일 IR을 전달한다.
+- 새 테스트 `tests/ir.rs`(3개): 호출 대상·표현식 타입 해소, 모노 인스턴스 본문/const 치환/타입 별칭 사전 계산, 로컬 배열 상수 메타데이터 검증.
+
+### Phase 1b 착수 지점
+
+- 교차 유닛 const-generic struct/메서드: 다른 유닛의 `struct_monos`/`mono_method_instances`를 IR 빌더(전역 낮은 단계)에서 모아 타입·생성자·메서드 본문을 방출 대상 유닛/소유 유닛에 배치한다.
+- 모노모픽화 자체(타입 추론·인스턴스 생성)는 아직 `typecheck.rs`에 있으므로, IR 빌더가 `CheckedProgram`의 모노 목록을 수용하는 현재 구조에서 전역 모노 수집으로 점진 이전한다.
+- 구조적 타입 별칭 전역 소유자 규칙(`alias_provider`)을 `multiunit.rs` 방출 옵션에서 IR 수준 소유권 정보로 흡수한다.
+
 ## 이유와 트레이드오프
 
 - 문자열 방출기 위에 기능을 계속 얹으면 교차 유닛 모노·제네릭 컬렉션·C 백엔드가 모두 같은 구조적 한계에 부딪힌다. Phase 0에서 확인한 실제 결함이 근거다.
@@ -42,6 +63,6 @@ Phase 1에서 **typed HIR/MIR(이하 typed IR)**을 단계적으로 도입한다
 ## 핸드오프
 
 - Phase 0 완료 기준: `Result` 비변형 레이아웃 + 관리형 payload, 구조적 타입 별칭 전역 소유자 규칙, `?` 전파 연산자.
-- Phase 1a 착수 지점: `src/typecheck.rs`의 `CheckedProgram`/`TypeChecker` 부수 맵 목록, `src/emit.rs`의 타입 수집(`collect_all_types`)와 방출 진입점(`emit_with_options`), `src/multiunit.rs`의 유닛 순환·타입 소유자 맵.
-- 우선 제거 대상: `collect_array_type` 재수집 단계, span 키 맵 조회(`expr_type`, `call_targets`), `struct_monos`/`mono_method_instances`의 유닛 로컬 가정.
-- 검증: `cargo test`(173개), `make examples`(11개), 새 기능 추가 시 골든 갱신 근거 기록.
+- Phase 1a 완료 기준: `cargo test` 177개 통과(FPC 포함), `make examples` 11개 통과, 골든 출력 변경 없음.
+- 다음(Phase 1b) 우선 제거 대상: `struct_monos`/`mono_method_instances`의 유닛 로컬 가정, `multiunit.rs`의 `alias_provider`/`skip_type_aliases`/`extra_uses` 임시 처리.
+- 검증 원칙: 새 기능 추가 시 골든 갱신 근거 기록, `fpc -Sew` 경고 0 유지.

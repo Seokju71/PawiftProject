@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod diag;
 pub mod emit;
+pub mod ir;
+pub mod lower;
 pub mod lexer;
 pub mod multiunit;
 pub mod parser;
@@ -57,7 +59,8 @@ pub fn compile_source(unit_name: &str, src: &str, emit_code: bool) -> CompileOut
         })
         .unwrap_or_else(|| unit_name.to_string());
 
-    let pascal = emit::emit(&actual_name, &parse_out.program, &checked, &interner);
+    let unit_ir = lower::lower(&actual_name, &parse_out.program, &checked, &interner);
+    let pascal = emit::emit(&unit_ir, &interner);
     CompileOutput {
         pascal: Some(pascal),
         diags,

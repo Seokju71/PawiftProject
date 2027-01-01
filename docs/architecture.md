@@ -34,6 +34,7 @@ Pawift는 하나의 언어 안에서 두 영역의 요구를 명확히 분리한
   → Hand-written LL(1) + Speculative-Generic Recursive-Descent Parser (src/parser.rs)
   → Typechecker + Effect/Copy/Definite-Assign/Escape Verifier (src/typecheck.rs)
   → Multi-Unit DAG Loader & Topological Compiler (src/multiunit.rs)
+  → Typed IR Lowering (HIR/MIR, src/ir.rs + src/lower.rs)
   → Free Pascal Emitter (src/emit.rs)
   → Free Pascal Compiler (fpc >= 3.2.2, -Sew) → Native Binary
 ```
@@ -44,7 +45,7 @@ Pawift는 하나의 언어 안에서 두 영역의 요구를 명확히 분리한
 ## 4. 저장소 모듈 구조
 
 ```text
-src/        Rust 컴파일러 (lexer, parser, typecheck, emit, multiunit, main)
+src/        Rust 컴파일러 (lexer, parser, typecheck, ir/lower, emit, multiunit, main)
 runtime/    s2p_rt.pas — 런타임 (Arena, Span/DynArray 헬퍼, 수치 가드, RealtimeGuard)
 lib/        표준 라이브러리 .sw 모듈 (math, str, sync, time, rand, fixed_str, fixed_map)
 examples/   실행 가능한 샘플 11개
