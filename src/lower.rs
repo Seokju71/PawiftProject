@@ -578,6 +578,7 @@ pub fn lower(
                     align: checked.align_attrs.get(&s.name).copied(),
                     is_pub: checked.pub_names.contains(&s.name),
                     is_generic,
+                    is_repr_c: sdef.map(|d| d.is_repr_c).unwrap_or(false),
                     span: s.span,
                 }));
             }
@@ -1028,6 +1029,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ct) = self.meta_call_target((span.lo, span.hi), fn_key) {
                 return match &ct {
                     CallTarget::Free { is_realtime, .. }
+                    | CallTarget::Intrinsic { is_realtime, .. }
                     | CallTarget::Method { is_realtime, .. }
                     | CallTarget::DynMethod { is_realtime, .. }
                     | CallTarget::ExtMethod { is_realtime, .. }
@@ -1339,8 +1341,9 @@ impl<'a> Lowerer<'a> {
                 body: self.lower_block(body, fn_key),
                 span: *span,
             },
-            ast::Stmt::Pas { code, span } => Stmt::Pas {
+            ast::Stmt::Pas { code, body_span, span } => Stmt::Pas {
                 code: *code,
+                body_span: *body_span,
                 span: *span,
             },
             ast::Stmt::Defer { expr, span } => Stmt::Defer {

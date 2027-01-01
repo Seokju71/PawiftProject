@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 207개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 225개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 갱신), 로컬 작업 트리 클린.
@@ -21,6 +21,10 @@
 ## 3. 완료된 개선(2027-01-01)과 남은 과제
 
 완료:
+- 구조적 소스맵 도입: Emitter가 문장 span 마커를 방출해 `.pas` 줄 범위 → `.sw` span 매핑을 만들고(출력에서는 마커 제거), FPC 진단 역매핑이 매핑을 우선 사용하며 미매핑 보일러플레이트만 기존 폴백을 쓴다.
+- C ABI/레이아웃 계약: `@repr(C)` 구조체(`{$packrecords C}`, C 호환 필드 검증 `E0455`)와 `@extern`/`@export` 시그니처 C ABI 검증, `--emit-header <file.h>` C99 헤더 생성, raylib 벤더 타입 `@repr(C)` 적용, C 가변인자 미지원 정책 문서화.
+- 증분 빌드 매니페스트 `.pawift/build-manifest`: Pawift/FPC 버전·옵션·include 경로·런타임/유닛 `.pas` 해시·의존성 기반 무효화와 실패 시 미갱신. 릴리스 감사 테스트(`tests/release_audit.rs`)로 `@realtime` 생성 코드의 할당/가드 토큰 부재와 릴리스 바이너리 가드 심볼 부재 검증.
+- 상태 축 정리: `docs/state-model.md`에 effect·borrow·alias·가변성·전역 소유권·Send/Sync·ABI 축과 조합 매트릭스를 정리하고 `tests/state_matrix.rs`로 조합 회귀 테스트 추가.
 - macOS/Windows 실검증 보류를 CI·문서에 반영한 Linux x86_64 기준선 정리.
 - `enum`/`match` 페이로드에서 파생된 `Span`/포인터의 백킹 추적(`E0445`).
 - `@pas` 블록 전역 쓰기 탐지: `@realtime`에서는 `E0450`, 일반 함수에서는 `W0451`(경고)+교차 함수 borrow 기록.
@@ -53,7 +57,7 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 207개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 225개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 

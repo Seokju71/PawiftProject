@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::diag::Diag;
 use crate::lexer::{Kw, Token, TokenKind};
-use crate::span::{Span, Sym};
+use crate::span::{Interner, Span, Sym};
 
 pub struct ParseOutput {
     pub program: Program,
@@ -21,6 +21,106 @@ pub fn parse(tokens: Vec<Token>) -> ParseOutput {
         program,
         diags: p.diags,
     }
+}
+
+/// Filter top-level declarations by `@cfg(...)` target conditions.
+///
+/// Supported conditions are `target_os` (aliases: `os`) and `target_arch`
+/// (alias: `arch`). A bare string argument is treated as `target_os`.
+/// Conditions within one attribute are ANDed; a mismatching declaration is
+/// removed before name resolution and type checking.
+pub fn apply_cfg(mut program: Program, interner: &Interner) -> (Program, Vec<Diag>) {
+    let mut diags = Vec::new();
+    program.decls.retain(|decl| {
+        let attrs = match decl {
+            Decl::Const { attrs, .. }
+            | Decl::Var { attrs, .. }
+            | Decl::Extension(ExtDecl { attrs, .. }) => attrs.as_slice(),
+            Decl::Func(f) => f.attrs.as_slice(),
+            Decl::Struct(s) => s.attrs.as_slice(),
+            Decl::Enum(e) => e.attrs.as_slice(),
+            Decl::Interface(i) => i.attrs.as_slice(),
+            Decl::Module { .. }
+            | Decl::Import { .. }
+            | Decl::PasUses { .. }
+            | Decl::Error(_) => &[],
+        };
+        let mut keep = true;
+        for attr in attrs {
+            if interner.resolve(attr.name) != "cfg" {
+                continue;
+            }
+            if attr.args.is_empty() {
+                diags.push(Diag::error(
+                    "E0456",
+                    "@cfg requires at least one condition",
+                    attr.span,
+                ));
+                continue;
+            }
+            for arg in &attr.args {
+                let label = arg
+                    .label
+                    .map(|l| interner.resolve(l))
+                    .unwrap_or("target_os");
+                let value = match &arg.value {
+                    AttrVal::Str(s) => interner.resolve(*s),
+                    _ => {
+                        diags.push(Diag::error(
+                            "E0456",
+                            format!("@cfg '{label}' expects a string literal"),
+                            arg.span,
+                        ));
+                        continue;
+                    }
+                };
+                let matched = match label {
+                    "target_os" | "os" => match value {
+                        "linux" | "macos" | "windows" => value == std::env::consts::OS,
+                        "unix" => cfg!(unix),
+                        _ => {
+                            diags.push(Diag::error(
+                                "E0456",
+                                format!("unknown @cfg target_os value '{value}'"),
+                                arg.span,
+                            ));
+                            true
+                        }
+                    },
+                    "target_arch" | "arch" => {
+                        let expected = match value {
+                            "amd64" => "x86_64",
+                            "arm64" => "aarch64",
+                            other => other,
+                        };
+                        if !matches!(expected, "x86_64" | "aarch64" | "x86" | "riscv64") {
+                            diags.push(Diag::error(
+                                "E0456",
+                                format!("unknown @cfg target_arch value '{value}'"),
+                                arg.span,
+                            ));
+                            true
+                        } else {
+                            expected == std::env::consts::ARCH
+                        }
+                    }
+                    other => {
+                        diags.push(Diag::error(
+                            "E0456",
+                            format!("unknown @cfg condition '{other}'"),
+                            arg.span,
+                        ));
+                        true
+                    }
+                };
+                if !matched {
+                    keep = false;
+                }
+            }
+        }
+        keep
+    });
+    (program, diags)
 }
 
 struct Parser {
@@ -236,7 +336,7 @@ impl Parser {
                     | Kw::Unsafe
                     | Kw::Defer,
                 )
-                | TokenKind::PasBlock(_)
+                | TokenKind::PasBlock(..)
                     if depth == 0 =>
                 {
                     break;
@@ -945,9 +1045,13 @@ impl Parser {
                     span: lo.merge(hi),
                 })
             }
-            TokenKind::PasBlock(code) => {
+            TokenKind::PasBlock(code, body_span) => {
                 let sp = self.bump().span;
-                Ok(Stmt::Pas { code, span: sp })
+                Ok(Stmt::Pas {
+                    code,
+                    body_span,
+                    span: sp,
+                })
             }
             TokenKind::Kw(Kw::Defer) => {
                 let lo = self.bump().span;

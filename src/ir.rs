@@ -20,6 +20,10 @@ pub enum CallTarget {
         mangled_name: String,
         is_realtime: bool,
     },
+    Intrinsic {
+        name: String,
+        is_realtime: bool,
+    },
     Method {
         name: String,
         is_realtime: bool,
@@ -386,6 +390,7 @@ pub enum Stmt {
     },
     Pas {
         code: Sym,
+        body_span: Span,
         span: Span,
     },
     Defer {
@@ -393,6 +398,29 @@ pub enum Stmt {
         span: Span,
     },
     Error(Span),
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Let { span, .. }
+            | Stmt::Var { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Expr { span, .. }
+            | Stmt::If { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::For { span, .. }
+            | Stmt::Match { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Break(span)
+            | Stmt::Continue(span)
+            | Stmt::Block(Block { span, .. })
+            | Stmt::Unsafe { span, .. }
+            | Stmt::Pas { span, .. }
+            | Stmt::Defer { span, .. }
+            | Stmt::Error(span) => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -458,6 +486,7 @@ pub struct StructDecl {
     pub align: Option<u32>,
     pub is_pub: bool,
     pub is_generic: bool,
+    pub is_repr_c: bool,
     pub span: Span,
 }
 

@@ -20,6 +20,7 @@
 | `@thread_local` | 최상위 `var` | `@realtime`에서 직접 읽고 쓸 수 있는 단일 스레드 소유 전역임을 표시 |
 | `@shared` | 최상위 `var` | 여러 스레드가 공유하는 전역. 타입이 `Sync`여야 한다(`E0454`). 스칼라는 `@realtime`에서 직접 읽기·쓰기 금지(`E0453`)이며 `&g`를 `atomic_*` 헬퍼에 전달해 접근. `@sync` struct 타입은 내부 동기화를 신뢰해 직접 접근 허용 |
 | `@opaque` | `struct` | 필드 접근과 구조체 리터럴 생성을 정의 유닛으로 제한(`E0442`). 다른 유닛에서는 타입 이름·전달·반환·메서드 호출만 가능. 검증된 도메인 타입의 불변식을 생성자에 가두는 용도 |
+| `@repr(C)` | 비제네릭 `struct` | C ABI 레코드 레이아웃(`{$packrecords C}`)과 C 호환 필드 타입을 선언. `@extern`/`@export` 시그니처의 구조체는 `@repr(C)`여야 함(`E0455`). 잘못된 형식·제네릭·비호환 필드는 `E0455` |
 | `@send` | `struct` | 구조체가 `Send` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Send`여야 함). 교차 스레드 전송 안전성에 대한 신뢰 마커이며 거짓 선언은 UB |
 | `@sync` | `struct` | 구조체가 `Sync` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Sync`여야 함). 내부 동기화로 `@shared` 전역 공유가 가능함을 나타내는 신뢰 마커이며 거짓 선언은 UB |
 | `@pas_effect(none \| alloc \| stringop \| exception \| io)` | `@pas`를 품은 `func`/메서드 | 함수의 `@pas` 블록 effect 계약 선언(모르는 이름은 `E0450`). 함수의 직접 effect에 합집합되어 `@realtime` 호출자가 `E0301`로 검사된다. `@realtime` 함수에 금지 effect를 선언하면 `E0450`. 거짓 주장은 **UB** |
@@ -52,6 +53,14 @@ func pawiftGain(x: f32, g: f32) -> f32 {
 ```
 
 구 `MANUAL.md`의 `@extern("C", effects: "none")` / `@export("C", name: ..., effects: "none")` 문법은 폐기된 것으로 [decisions/0004-legacy-c-abi-syntax.md](decisions/0004-legacy-c-abi-syntax.md)에 격리한다.
+
+### 1.4 C ABI 레이아웃과 가변인자 정책
+
+- `@extern`/`@export` 함수의 매개변수·반환 타입은 스칼라, `Ptr<T>`/`MutPtr<T>`, 또는 `@repr(C)` 구조체여야 한다. 그 밖의 타입(`String`, `[T]`, `Span`, `Result`, `T?`, `dyn I`, 제네릭/열거형 등)은 `E0455`다.
+- `@repr(C)` 구조체의 필드는 스칼라, `Ptr`/`MutPtr`, 다른 `@repr(C)` 구조체, 그 고정 배열만 허용한다. Emitter는 해당 레코드를 `{$push}{$packrecords C}`/`{$pop}`으로 감싼다.
+- `@export` 함수 선언은 `pawift build ... --emit-header <file.h>`로 C99 헤더로 방출할 수 있다. 헤더에는 같은 컴파일 범위의 `@repr(C)` 구조체 정의와 `@export` 프로토타입이 포함된다.
+- **C 가변인자 함수(`printf`, `snprintf` 등)는 선언할 수 없다.** 가변인자 `@extern` 문법을 의도적으로 제공하지 않으므로 ABI 오용을 피하고, 필요한 경우 비가변인자 C 래퍼 함수를 `@extern`으로 선언하거나 `@pas` 경계 안에서 호출한다.
+- OS별 구조체 레이아웃·상수 차이는 벤더 바인딩에서 분리해 관리한다(예: `lib/vendor/`, 조건부 `@pas_uses`).
 
 ## 2. `defer`, `forward;` 호이스팅, Sibling Locals, SourceMap
 

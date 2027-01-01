@@ -284,6 +284,7 @@ pub enum Stmt {
     },
     Pas {
         code: Sym,
+        body_span: Span,
         span: Span,
     },
     Defer {

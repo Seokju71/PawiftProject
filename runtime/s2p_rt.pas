@@ -91,7 +91,20 @@ procedure rt_guard_f2i_u16(x: Double);
 procedure rt_guard_f2i_u32(x: Double);
 procedure rt_guard_f2i_u64(x: Double);
 
+function rt_atomic_load_i32(var target: LongInt): LongInt;
+procedure rt_atomic_store_i32(var target: LongInt; val: LongInt);
+function rt_atomic_add_i32(var target: LongInt; delta: LongInt): LongInt;
+function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
+function rt_monotonic_ms: QWord;
+function rt_monotonic_us: QWord;
+procedure rt_sleep_ms(ms: LongWord);
+function rt_str_from_dyn_u8(const data: TDynArr_u8): AnsiString;
+function rt_fs_read_text(const path: AnsiString; var data: AnsiString): LongInt;
+function rt_fs_write_text(const path: AnsiString; const text: AnsiString): LongInt;
+
 implementation
+
+uses SysUtils;
 
 procedure rt_enter; inline;
 begin
@@ -114,6 +127,123 @@ threadvar
 function rt_thread_id: PtrUInt; inline;
 begin
   Result := PtrUInt(@rt_tls_anchor);
+end;
+
+function rt_atomic_load_i32(var target: LongInt): LongInt;
+begin
+  System.ReadBarrier;
+  Result := System.InterlockedExchangeAdd(target, 0);
+end;
+
+procedure rt_atomic_store_i32(var target: LongInt; val: LongInt);
+var
+  dummy: LongInt;
+begin
+  System.WriteBarrier;
+  dummy := System.InterlockedExchange(target, val);
+  if dummy = 0 then ; // keep compiler quiet about unused result
+end;
+
+function rt_atomic_add_i32(var target: LongInt; delta: LongInt): LongInt;
+begin
+  Result := System.InterlockedExchangeAdd(target, delta);
+end;
+
+function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
+begin
+  Result := System.InterlockedCompareExchange(target, desired, expected) = expected;
+end;
+
+function rt_monotonic_ms: QWord;
+begin
+  Result := QWord(SysUtils.GetTickCount64);
+end;
+
+function rt_monotonic_us: QWord;
+begin
+  Result := QWord(SysUtils.GetTickCount64) * 1000;
+end;
+
+procedure rt_sleep_ms(ms: LongWord);
+begin
+  SysUtils.Sleep(ms);
+end;
+
+function rt_str_from_dyn_u8(const data: TDynArr_u8): AnsiString;
+var
+  n: LongInt;
+begin
+  n := Length(data);
+  SetLength(Result, n);
+  if n > 0 then
+    System.Move(data[0], Result[1], n);
+end;
+
+function rt_fs_read_text(const path: AnsiString; var data: AnsiString): LongInt;
+var
+  f: File;
+  size: Int64;
+  n: LongInt;
+begin
+  data := '';
+  Result := 0;
+  size := 0;
+  n := 0;
+  {$I-}
+  AssignFile(f, path);
+  Reset(f, 1);
+  if IOResult <> 0 then begin
+    Result := 1;
+    Exit;
+  end;
+  size := FileSize(f);
+  if size < 0 then begin
+    CloseFile(f);
+    Result := 2;
+    Exit;
+  end;
+  SetLength(data, size);
+  if size > 0 then begin
+    BlockRead(f, data[1], LongInt(size), n);
+    if (IOResult <> 0) or (n <> LongInt(size)) then begin
+      CloseFile(f);
+      data := '';
+      Result := 2;
+      Exit;
+    end;
+  end;
+  CloseFile(f);
+  if IOResult <> 0 then
+    Result := 2;
+  {$I+}
+end;
+
+function rt_fs_write_text(const path: AnsiString; const text: AnsiString): LongInt;
+var
+  f: File;
+  n: LongInt;
+begin
+  Result := 0;
+  n := 0;
+  {$I-}
+  AssignFile(f, path);
+  Rewrite(f, 1);
+  if IOResult <> 0 then begin
+    Result := 1;
+    Exit;
+  end;
+  if Length(text) > 0 then begin
+    BlockWrite(f, text[1], Length(text), n);
+    if (IOResult <> 0) or (n <> Length(text)) then begin
+      CloseFile(f);
+      Result := 1;
+      Exit;
+    end;
+  end;
+  CloseFile(f);
+  if IOResult <> 0 then
+    Result := 1;
+  {$I+}
 end;
 
 procedure rt_arena_check_owner(var a: TS2pArena); inline;

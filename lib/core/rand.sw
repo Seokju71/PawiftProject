@@ -4,18 +4,14 @@ module rand;
 @realtime
 func xorshift64_step(state: inout u64) -> u64 {
   var x: u64 = state;
-  var out: u64 = 0;
-  @pas {
-    {$push}{$Q-}{$R-}
-    if x = 0 then x := QWord($9E3779B97F4A7C15);
-    x := x xor (x shr 12);
-    x := x xor (x shl 25);
-    x := x xor (x shr 27);
-    state := x;
-    out := x * QWord($2545F4914F6CDD1D);
-    {$pop}
+  if x == 0 {
+    x = 0x9E3779B97F4A7C15 as u64;
   }
-  return out;
+  x = x ^ (x >> 12);
+  x = x ^ (x << 25);
+  x = x ^ (x >> 27);
+  state = x;
+  return x * (0x2545F4914F6CDD1D as u64);
 }
 
 @pub

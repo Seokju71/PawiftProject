@@ -319,6 +319,7 @@ pub fn check_with_context(
         pub_names: HashSet::new(),
         priv_names: HashSet::new(),
         fn_direct_effects: HashMap::new(),
+        intrinsics: HashMap::new(),
         fn_callees: HashMap::new(),
         fn_direct_global_muts: HashMap::new(),
         requested_func_monos: Vec::new(),
@@ -396,6 +397,7 @@ struct TypeChecker<'a> {
     func_by_name: HashMap<Sym, Vec<FuncId>>,
     func_bodies: HashMap<FuncId, Block>,
     externs: HashMap<FuncId, ExternInfo>,
+    intrinsics: HashMap<FuncId, String>,
     exports: Vec<(FuncId, ExportInfo)>,
     export_names: HashSet<String>,
     mono_instances: Vec<MonoInstance>,
@@ -479,6 +481,53 @@ impl<'a> TypeChecker<'a> {
 
     fn has_attr(&self, attrs: &[Attr], name: &str) -> bool {
         attrs.iter().any(|a| self.interner.resolve(a.name) == name)
+    }
+
+    fn free_call_target(&self, fid: FuncId, sig: &FuncSig) -> CallTarget {
+        if let Some(name) = self.intrinsics.get(&fid) {
+            CallTarget::Intrinsic {
+                name: name.clone(),
+                is_realtime: sig.is_realtime,
+            }
+        } else {
+            CallTarget::Free {
+                mangled_name: sig.mangled_name.clone(),
+                is_realtime: sig.is_realtime,
+            }
+        }
+    }
+
+    fn parse_intrinsic_attr(&mut self, attrs: &[Attr], fn_name: Sym) -> String {
+        let mut name = self.interner.resolve(fn_name).to_string();
+        let Some(attr) = attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == "intrinsic")
+        else {
+            return name;
+        };
+        for arg in &attr.args {
+            if let Some(lbl) = arg.label {
+                if self.interner.resolve(lbl) != "name" {
+                    let label = self.interner.resolve(lbl).to_string();
+                    self.error(
+                        "E0435",
+                        format!("unknown @intrinsic argument '{label}'"),
+                        arg.span,
+                    );
+                    continue;
+                }
+            }
+            if let AttrVal::Str(s) = arg.value {
+                name = self.interner.resolve(s).to_string();
+            } else {
+                self.error(
+                    "E0435",
+                    "@intrinsic name must be a string literal",
+                    arg.span,
+                );
+            }
+        }
+        name
     }
 
     fn imported_opaque_struct(&self, sym: Sym) -> bool {
@@ -591,6 +640,7 @@ impl<'a> TypeChecker<'a> {
                             is_send: self.has_attr(&s.attrs, "send"),
                             is_sync: self.has_attr(&s.attrs, "sync"),
                             is_opaque: self.has_attr(&s.attrs, "opaque"),
+                            is_repr_c: self.has_attr(&s.attrs, "repr"),
                         },
                     );
                 }
@@ -759,6 +809,9 @@ impl<'a> TypeChecker<'a> {
                     // substituted field types instead of an empty field list.
                     if let Some(def) = self.structs.get_mut(&s.name) {
                         def.fields = fields.clone();
+                    }
+                    if self.has_attr(&s.attrs, "repr") {
+                        self.validate_repr_c(s, &fields);
                     }
                     let mut methods = HashMap::new();
                     for m in &s.methods {
@@ -1006,6 +1059,33 @@ impl<'a> TypeChecker<'a> {
                     let declared_eff = self.parse_effect_attr(&f.attrs);
                     let has_extern = self.has_attr(&f.attrs, "extern");
                     let has_export = self.has_attr(&f.attrs, "export");
+                    if has_extern || has_export {
+                        let api = if has_extern { "@extern" } else { "@export" };
+                        for (pname, _, pty) in &params {
+                            if !self.c_abi_type_ok(pty, 0) {
+                                self.error(
+                                    "E0455",
+                                    format!(
+                                        "{} parameter '{}' uses a non-C-ABI type '{}'; use scalars, Ptr/MutPtr, or @repr(C) structs",
+                                        api,
+                                        self.interner.resolve(*pname),
+                                        pty
+                                    ),
+                                    f.span,
+                                );
+                            }
+                        }
+                        if ret != Type::Unit && !self.c_abi_type_ok(&ret, 0) {
+                            self.error(
+                                "E0455",
+                                format!(
+                                    "{} return type '{}' is not C-ABI compatible; use a scalar, Ptr/MutPtr, or @repr(C) struct",
+                                    api, ret
+                                ),
+                                f.span,
+                            );
+                        }
+                    }
                     if has_extern {
                         if f.body.is_some() {
                             self.error("E0435", "@extern function cannot have a body", f.span);
@@ -1037,6 +1117,56 @@ impl<'a> TypeChecker<'a> {
                             );
                         }
                         self.exports.push((id, info));
+                    }
+
+                    let has_intrinsic = self.has_attr(&f.attrs, "intrinsic");
+                    if has_intrinsic {
+                        if has_extern || has_export {
+                            self.error(
+                                "E0435",
+                                "@intrinsic cannot be combined with @extern or @export",
+                                f.span,
+                            );
+                        }
+                        if f.body.is_some() {
+                            self.error(
+                                "E0435",
+                                "@intrinsic function cannot have a body",
+                                f.span,
+                            );
+                        }
+                        if declared_eff.is_none() {
+                            self.error(
+                                "E0433",
+                                "@intrinsic function requires @effect(...)",
+                                f.span,
+                            );
+                        } else if let Some(eff) = declared_eff {
+                            self.fn_direct_effects.insert(key.clone(), eff);
+                        }
+                        if is_pub {
+                            self.error(
+                                "E0435",
+                                "@intrinsic function must be private; wrap it in a @pub function",
+                                f.span,
+                            );
+                        }
+                        if !generics.is_empty() {
+                            self.error(
+                                "E0434",
+                                "@intrinsic cannot be applied to generic function",
+                                f.span,
+                            );
+                        }
+                        let iname = self.parse_intrinsic_attr(&f.attrs, f.name);
+                        if !crate::intrinsics::is_known(&iname) {
+                            self.error(
+                                "E0435",
+                                format!("unknown intrinsic '{iname}'"),
+                                f.span,
+                            );
+                        }
+                        self.intrinsics.insert(id, iname);
                     }
 
                     let sig = FuncSig {
@@ -1669,6 +1799,94 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             TypeExpr::Error(_) => Type::Error,
+        }
+    }
+
+    fn validate_repr_c(&mut self, s: &StructDecl, fields: &[(Sym, Type)]) {
+        let attr = s
+            .attrs
+            .iter()
+            .find(|a| self.interner.resolve(a.name) == "repr")
+            .unwrap();
+        let valid_form = attr.args.len() == 1
+            && attr.args[0].label.is_none()
+            && matches!(attr.args[0].value, AttrVal::Ident(id) if self.interner.resolve(id) == "C");
+        if !valid_form {
+            self.error("E0455", "@repr only supports the form @repr(C)", attr.span);
+        }
+        if !s.generics.is_empty() {
+            self.error(
+                "E0455",
+                format!(
+                    "@repr(C) cannot be applied to generic struct '{}'",
+                    self.interner.resolve(s.name)
+                ),
+                s.span,
+            );
+        }
+        for (fname, fty) in fields {
+            if !self.c_repr_field_ok(fty, 0) {
+                self.error(
+                    "E0455",
+                    format!(
+                        "@repr(C) struct '{}' field '{}' has non-C-layout type '{}'",
+                        self.interner.resolve(s.name),
+                        self.interner.resolve(*fname),
+                        fty
+                    ),
+                    s.span,
+                );
+            }
+        }
+    }
+
+    fn c_scalar_ok(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+                | Type::Bool
+        )
+    }
+
+    fn c_repr_field_ok(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Type::Ptr(_) | Type::MutPtr(_) => true,
+            Type::Array { elem, .. } | Type::ParamArray { elem, .. } => {
+                self.c_repr_field_ok(elem, depth + 1)
+            }
+            Type::Struct(sym) => self
+                .structs
+                .get(sym)
+                .map(|d| d.is_repr_c)
+                .unwrap_or(false),
+            _ => Self::c_scalar_ok(ty),
+        }
+    }
+
+    fn c_abi_type_ok(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Type::Ptr(_) | Type::MutPtr(_) => true,
+            Type::Struct(sym) => self
+                .structs
+                .get(sym)
+                .map(|d| d.is_repr_c)
+                .unwrap_or(false),
+            _ => Self::c_scalar_ok(ty),
         }
     }
 
@@ -4023,7 +4241,7 @@ impl<'a> TypeChecker<'a> {
                 self.defer_depth -= 1;
                 false
             }
-            Stmt::Pas { code, span } => {
+            Stmt::Pas { code, span, .. } => {
                 if self.current_is_realtime {
                     self.check_pas_realtime_tokens(code, *span);
                 }
@@ -6507,13 +6725,8 @@ impl<'a> TypeChecker<'a> {
             let sig = self.func_sigs[fid].clone();
             self.note_call(FnKey::Free(fid), span, scopes);
             self.check_call_args(&sig.params, args, span, scopes);
-            self.set_call_target(
-                (span.lo, span.hi),
-                CallTarget::Free {
-                    mangled_name: sig.mangled_name.clone(),
-                    is_realtime: sig.is_realtime,
-                },
-            );
+            let target = self.free_call_target(fid, &sig);
+            self.set_call_target((span.lo, span.hi), target);
             return self.record_expr_ty(span, sig.ret);
         }
 
@@ -6551,13 +6764,8 @@ impl<'a> TypeChecker<'a> {
                 let sig = self.func_sigs[fid].clone();
                 self.note_call(FnKey::Free(fid), span, scopes);
                 self.check_call_args(&sig.params, args, span, scopes);
-                self.set_call_target(
-                    (span.lo, span.hi),
-                    CallTarget::Free {
-                        mangled_name: sig.mangled_name.clone(),
-                        is_realtime: sig.is_realtime,
-                    },
-                );
+                let target = self.free_call_target(fid, &sig);
+                self.set_call_target((span.lo, span.hi), target);
                 return self.record_expr_ty(span, sig.ret);
             } else if non_gen_matches.len() > 1 {
                 self.error(

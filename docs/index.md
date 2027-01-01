@@ -15,6 +15,7 @@
 | [memory-model.md](memory-model.md) | 64B 복사 규칙, `Span`/`Arena`/`Ptr`/`[T]` 메모리 규칙, 수명·무효화·앨리어싱 | v0.1.0 | 정본 / 분할 반영 |
 | [effects-ffi.md](effects-ffi.md) | 속성, effect 시스템, `defer`, `@pas` 계약, `@extern`/`@export` | v0.1.0 | 정본 / 분할 반영 |
 | [runtime-constraints.md](runtime-constraints.md) | 지원 OS/FPC 버전·플래그, 백엔드 불변식, 런타임 가드, 동시성, UB | v0.1.0 | 정본 / 분할 반영 |
+| [state-model.md](state-model.md) | 정적 상태 축(effect·borrow·alias·소유권·Sync·ABI) 표와 조합 회귀 매트릭스 | v0.1.0 | 정본 / 분할 반영 |
 | [stdlib.md](stdlib.md) | 빌트인 함수·메서드, `/lib/` 표준 모듈 API | v0.1.0 | 정본 / 분할 반영 |
 | [cli-and-build.md](cli-and-build.md) | 설치 레이아웃, 탐색 우선순위, CLI, 다중 유닛, 빌드·예제 명령 | v0.1.0 | 정본 / 분할 반영 |
 | [diagnostics.md](diagnostics.md) | 진단 코드 총람과 자주 만나는 컴파일 에러 해결법 | v0.1.0 | 정본 / 분할 반영 |

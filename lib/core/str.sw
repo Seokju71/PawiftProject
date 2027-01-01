@@ -6,48 +6,90 @@ enum ParseError {
   invalid,
 }
 
+// Compiler intrinsics (no @pas blocks in the stdlib).
+@intrinsic("str_copy")
+@effect(none)
+@cold
+func intrinsic_str_copy(s: String, start: i32, count: i32) -> String;
+
+@intrinsic("str_pos")
+@effect(none)
+@cold
+func intrinsic_str_pos(needle: String, haystack: String) -> i32;
+
+@intrinsic("str_val_i32")
+@effect(none)
+@cold
+func intrinsic_str_val_i32(s: String, v: inout i32, code: inout i32);
+
+@intrinsic("str_val_f32")
+@effect(none)
+@cold
+func intrinsic_str_val_f32(s: String, v: inout f32, code: inout i32);
+
+@intrinsic("str_from_u8_array")
+@effect(alloc)
+@cold
+func intrinsic_str_from_u8_array(const data: [u8]) -> String;
+
 @pub
 @cold
 func trim(s: String) -> String {
+  let bytes: Span<u8> = s.bytes();
   var i: i32 = 1;
   var j: i32 = s.len;
-  var out: String = "";
-  @pas {
-    while (i <= j) and (s[i] in [' ', #9, #10, #13]) do Inc(i);
-    while (j >= i) and (s[j] in [' ', #9, #10, #13]) do Dec(j);
-    if i <= j then out := System.Copy(s, i, j - i + 1) else out := '';
+  while i <= j {
+    let c: u8 = bytes[i - 1];
+    if (c == 32) || (c == 9) || (c == 10) || (c == 13) {
+      i = i + 1;
+    } else {
+      break;
+    }
   }
-  return out;
+  while j >= i {
+    let c: u8 = bytes[j - 1];
+    if (c == 32) || (c == 9) || (c == 10) || (c == 13) {
+      j = j - 1;
+    } else {
+      break;
+    }
+  }
+  if i <= j {
+    return intrinsic_str_copy(s, i, j - i + 1);
+  }
+  return "";
 }
 
 @pub
 @cold
 func to_upper(s: String) -> String {
-  var out: String = s;
-  var i: i32 = 1;
-  var n: i32 = s.len;
-  @pas {
-    System.UniqueString(out);
-    for i := 1 to n do
-      if (out[i] >= 'a') and (out[i] <= 'z') then
-        out[i] := Chr(Ord(out[i]) - 32);
+  let src: Span<u8> = s.bytes();
+  var out: [u8];
+  for i: i32 in 0..<src.len {
+    let b: u8 = src[i];
+    if (b >= 97) && (b <= 122) {
+      out.push((b - 32) as u8);
+    } else {
+      out.push(b);
+    }
   }
-  return out;
+  return intrinsic_str_from_u8_array(out);
 }
 
 @pub
 @cold
 func to_lower(s: String) -> String {
-  var out: String = s;
-  var i: i32 = 1;
-  var n: i32 = s.len;
-  @pas {
-    System.UniqueString(out);
-    for i := 1 to n do
-      if (out[i] >= 'A') and (out[i] <= 'Z') then
-        out[i] := Chr(Ord(out[i]) + 32);
+  let src: Span<u8> = s.bytes();
+  var out: [u8];
+  for i: i32 in 0..<src.len {
+    let b: u8 = src[i];
+    if (b >= 65) && (b <= 90) {
+      out.push((b + 32) as u8);
+    } else {
+      out.push(b);
+    }
   }
-  return out;
+  return intrinsic_str_from_u8_array(out);
 }
 
 @pub
@@ -56,11 +98,7 @@ func contains(haystack: String, needle: String) -> bool {
   if needle.is_empty {
     return true;
   }
-  var found: bool = false;
-  @pas {
-    found := System.Pos(needle, haystack) > 0;
-  }
-  return found;
+  return intrinsic_str_pos(needle, haystack) > 0;
 }
 
 @pub
@@ -72,11 +110,7 @@ func starts_with(s: String, prefix: String) -> bool {
   if prefix.is_empty {
     return true;
   }
-  var ok_flag: bool = false;
-  @pas {
-    ok_flag := System.Copy(s, 1, System.Length(prefix)) = prefix;
-  }
-  return ok_flag;
+  return intrinsic_str_copy(s, 1, prefix.len) == prefix;
 }
 
 @pub
@@ -88,11 +122,8 @@ func ends_with(s: String, suffix: String) -> bool {
   if suffix.is_empty {
     return true;
   }
-  var ok_flag: bool = false;
-  @pas {
-    ok_flag := System.Copy(s, System.Length(s) - System.Length(suffix) + 1, System.Length(suffix)) = suffix;
-  }
-  return ok_flag;
+  let start: i32 = s.len - suffix.len + 1;
+  return intrinsic_str_copy(s, start, suffix.len) == suffix;
 }
 
 @pub
@@ -103,17 +134,13 @@ func replace(s: String, from_s: String, to_s: String) -> String {
   }
   var rest: String = s;
   var out: String = "";
-  var p: i32 = 0;
-  @pas {
-    p := System.Pos(from_s, rest);
-    while p > 0 do
-    begin
-      out := out + System.Copy(rest, 1, p - 1) + to_s;
-      rest := System.Copy(rest, p + System.Length(from_s), System.Length(rest));
-      p := System.Pos(from_s, rest);
-    end;
-    out := out + rest;
+  var p: i32 = intrinsic_str_pos(from_s, rest);
+  while p > 0 {
+    out = out + intrinsic_str_copy(rest, 1, p - 1) + to_s;
+    rest = intrinsic_str_copy(rest, p + from_s.len, rest.len);
+    p = intrinsic_str_pos(from_s, rest);
   }
+  out = out + rest;
   return out;
 }
 
@@ -127,16 +154,11 @@ func split(s: String, sep: String, out: inout [String]) {
   }
   var rest: String = s;
   var part: String = "";
-  var p: i32 = 0;
-  @pas {
-    p := System.Pos(sep, rest);
-  }
+  var p: i32 = intrinsic_str_pos(sep, rest);
   while p > 0 {
-    @pas {
-      part := System.Copy(rest, 1, p - 1);
-      rest := System.Copy(rest, p + System.Length(sep), System.Length(rest));
-      p := System.Pos(sep, rest);
-    }
+    part = intrinsic_str_copy(rest, 1, p - 1);
+    rest = intrinsic_str_copy(rest, p + sep.len, rest.len);
+    p = intrinsic_str_pos(sep, rest);
     out.push(part);
   }
   out.push(rest);
@@ -147,9 +169,7 @@ func split(s: String, sep: String, out: inout [String]) {
 func parse_i32(s: String) -> Result<i32, ParseError> {
   var v: i32 = 0;
   var code: i32 = 0;
-  @pas {
-    System.Val(s, v, code);
-  }
+  intrinsic_str_val_i32(s, &v, &code);
   if code != 0 {
     return err(ParseError.invalid);
   }
@@ -161,9 +181,7 @@ func parse_i32(s: String) -> Result<i32, ParseError> {
 func parse_f32(s: String) -> Result<f32, ParseError> {
   var v: f32 = 0.0;
   var code: i32 = 0;
-  @pas {
-    System.Val(s, v, code);
-  }
+  intrinsic_str_val_f32(s, &v, &code);
   if code != 0 {
     return err(ParseError.invalid);
   }
@@ -255,14 +273,7 @@ struct StringBuilder {
   @pub
   @cold
   func build() -> String {
-    var out: String = "";
-    let n: i32 = data.len;
-    @pas {
-      System.SetLength(out, n);
-      if n > 0 then
-        System.Move(data[0], out[1], n);
-    }
-    return out;
+    return intrinsic_str_from_u8_array(data);
   }
 }
 

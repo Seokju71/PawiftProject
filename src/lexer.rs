@@ -55,7 +55,7 @@ pub enum TokenKind {
         spec: Option<Sym>,
         text: Sym,
     },
-    PasBlock(Sym),
+    PasBlock(Sym, Span),
     Ident(Sym),
     Kw(Kw),
 
@@ -227,10 +227,14 @@ pub fn lex(src: &str, interner: &mut Interner) -> LexOutput {
                             Span::new(start as u32, p as u32),
                         ));
                     } else {
-                        let raw = src[body_start..p - 1].trim();
+                        let raw_slice = &src[body_start..p - 1];
+                        let raw = raw_slice.trim();
+                        let lead = raw_slice.len() - raw_slice.trim_start().len();
+                        let raw_lo = (body_start + lead) as u32;
+                        let body_span = Span::new(raw_lo, raw_lo + raw.len() as u32);
                         let sym = interner.intern(raw);
                         tokens.push(Token {
-                            kind: TokenKind::PasBlock(sym),
+                            kind: TokenKind::PasBlock(sym, body_span),
                             span: Span::new(start as u32, p as u32),
                         });
                     }

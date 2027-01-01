@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use crate::ast::{AssignOp, BinOp, Passing, Pattern, UnOp};
 use crate::ir::*;
-use crate::span::{Interner, Sym};
+use crate::span::{Interner, Span, Sym};
 use crate::ty::{
     enum_case_pascal_name, mangle_pascal_ident, variant_field_pascal_name, Type,
 };
@@ -11,6 +11,45 @@ use crate::ty::{
 #[derive(Debug, Clone, Default)]
 pub struct EmitOptions {
     pub use_visibility: bool,
+}
+
+/// One generated Pascal line range mapped back to a Pawift source span.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceMapRange {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub span: Span,
+}
+
+/// Structural map from emitted Pascal line numbers (1-based) to source spans.
+#[derive(Debug, Clone, Default)]
+pub struct SourceMap {
+    pub ranges: Vec<SourceMapRange>,
+}
+
+impl SourceMap {
+    /// Resolve a Pascal line to the innermost mapped source span.
+    pub fn lookup(&self, line: u32) -> Option<Span> {
+        self.ranges
+            .iter()
+            .filter(|r| r.start_line <= line && line <= r.end_line)
+            // Prefer the latest-starting range; on identical starts (e.g. a raw
+            // @pas line nested at the start of its enclosing statement) prefer
+            // the narrower/inner range.
+            .min_by_key(|r| {
+                (
+                    std::cmp::Reverse(r.start_line),
+                    r.end_line.saturating_sub(r.start_line),
+                )
+            })
+            .map(|r| r.span)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmitOutput {
+    pub code: String,
+    pub source_map: SourceMap,
 }
 
 pub fn emit(unit: &Unit, interner: &Interner) -> String {
@@ -22,13 +61,60 @@ pub fn emit_with_options(
     interner: &Interner,
     opts: &EmitOptions,
 ) -> String {
+    emit_with_source_map(unit, interner, opts).code
+}
+
+pub fn emit_with_source_map(
+    unit: &Unit,
+    interner: &Interner,
+    opts: &EmitOptions,
+) -> EmitOutput {
     let mut e = Emitter {
         unit,
         interner,
         opts,
         const_ints: HashMap::new(),
     };
-    e.emit_program()
+    let raw = e.emit_program();
+    let (code, source_map) = strip_source_markers(&raw);
+    EmitOutput { code, source_map }
+}
+
+fn strip_source_markers(raw: &str) -> (String, SourceMap) {
+    let mut code = String::with_capacity(raw.len());
+    let mut ranges = Vec::new();
+    let mut stack: Vec<(Span, u32)> = Vec::new();
+    let mut out_line: u32 = 0;
+    for chunk in raw.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']).trim();
+        if let Some(rest) = line.strip_prefix("{@pawift-s:").and_then(|s| s.strip_suffix('}')) {
+            if let Some((lo, hi)) = rest.split_once(':') {
+                if let (Ok(lo), Ok(hi)) = (lo.parse::<u32>(), hi.parse::<u32>()) {
+                    stack.push((Span::new(lo, hi), out_line + 1));
+                    continue;
+                }
+            }
+        }
+        if line == "{@pawift-e}" {
+            if let Some((span, start_line)) = stack.pop() {
+                let end_line = out_line;
+                if out_line >= start_line && end_line >= start_line {
+                    ranges.push(SourceMapRange {
+                        start_line,
+                        end_line,
+                        span,
+                    });
+                }
+            }
+            continue;
+        }
+        code.push_str(chunk);
+        out_line += 1;
+        if !chunk.ends_with('\n') {
+            // split_inclusive only produces a bare trailing chunk if there is no newline.
+        }
+    }
+    (code, SourceMap { ranges })
 }
 
 struct Emitter<'a> {
@@ -1155,6 +1241,9 @@ impl<'a> Emitter<'a> {
             return;
         }
         let sname = self.interner.resolve(s.name);
+        if s.is_repr_c {
+            out.push_str("  {$push}{$packrecords C}\n");
+        }
         let _ = writeln!(out, "  T{sname} = record");
         for (fsym, fty) in &s.fields {
             let fname = mangle_pascal_ident(self.interner.resolve(*fsym));
@@ -1193,6 +1282,9 @@ impl<'a> Emitter<'a> {
             }
         }
         let _ = writeln!(out, "    end;");
+        if s.is_repr_c {
+            out.push_str("  {$pop}\n");
+        }
         let _ = writeln!(out, "  P{sname} = ^T{sname};");
     }
 
@@ -1741,6 +1833,13 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt, depth: usize, is_tail: bool) {
+        let sp = stmt.span();
+        let _ = writeln!(self.body, "{{@pawift-s:{}:{}}}", sp.lo, sp.hi);
+        self.emit_stmt_inner(stmt, depth, is_tail);
+        let _ = writeln!(self.body, "{{@pawift-e}}");
+    }
+
+    fn emit_stmt_inner(&mut self, stmt: &Stmt, depth: usize, is_tail: bool) {
         let ind = Self::indent(depth);
         match stmt {
             Stmt::Let { name, ty, init, .. } => {
@@ -2105,9 +2204,21 @@ impl<'a> FnEmitter<'a> {
                 self.emit_block_stmts(&b.stmts, depth + 1, false);
                 let _ = writeln!(self.body, "{ind}end;");
             }
-            Stmt::Pas { code, .. } => {
+            Stmt::Pas { code, body_span, .. } => {
                 let raw = self.emitter.interner.resolve(*code);
-                let _ = writeln!(self.body, "{ind}{raw}");
+                let mut off: u32 = 0;
+                for (idx, line) in raw.split('\n').enumerate() {
+                    let lo = body_span.lo.saturating_add(off);
+                    let hi = lo.saturating_add(line.len() as u32);
+                    let _ = writeln!(self.body, "{{@pawift-s:{lo}:{hi}}}");
+                    if idx == 0 {
+                        let _ = writeln!(self.body, "{ind}{line}");
+                    } else {
+                        let _ = writeln!(self.body, "{line}");
+                    }
+                    let _ = writeln!(self.body, "{{@pawift-e}}");
+                    off = off.saturating_add(line.len() as u32 + 1);
+                }
             }
             Stmt::Error(_) => {}
         }
@@ -2359,6 +2470,13 @@ impl<'a> FnEmitter<'a> {
                                 .map(|a| self.emit_expr(&a.value, depth, pre))
                                 .collect();
                             return format!("{mangled_name}({})", parts.join(", "));
+                        }
+                        CallTarget::Intrinsic { name, .. } => {
+                            let parts: Vec<String> = args
+                                .iter()
+                                .map(|a| self.emit_expr(&a.value, depth, pre))
+                                .collect();
+                            return emit_intrinsic_call(name, &parts);
                         }
                         CallTarget::Method { name, .. } => {
                             if let Expr::Member { base, .. } = callee.as_ref() {
@@ -3011,6 +3129,38 @@ fn collect_expr_free_targets(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::FnLit { body, .. } => collect_block_free_targets(body, out),
         _ => {}
+    }
+}
+
+fn emit_intrinsic_call(name: &str, args: &[String]) -> String {
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    match name {
+        "math_sqrt_f32" => format!("Single(System.Sqrt(Double({})))", a(0)),
+        "math_sqrt_f64" => format!("System.Sqrt({})", a(0)),
+        "math_trunc_f32" => format!("Single(System.Int(Double({})))", a(0)),
+        "math_trunc_f64" => format!("System.Int({})", a(0)),
+        "math_sin_f32" => format!("Single(System.Sin(Double({})))", a(0)),
+        "math_sin_f64" => format!("System.Sin({})", a(0)),
+        "math_cos_f32" => format!("Single(System.Cos(Double({})))", a(0)),
+        "math_cos_f64" => format!("System.Cos({})", a(0)),
+        "math_atan_f32" => format!("Single(System.ArcTan(Double({})))", a(0)),
+        "math_exp_f32" => format!("Single(System.Exp(Double({})))", a(0)),
+        "math_exp_f64" => format!("System.Exp({})", a(0)),
+        "math_ln_f32" => format!("Single(System.Ln(Double({})))", a(0)),
+        "math_ln_f64" => format!("System.Ln({})", a(0)),
+        "str_copy" => format!("System.Copy({}, {}, {})", a(0), a(1), a(2)),
+        "str_pos" => format!("System.Pos({}, {})", a(0), a(1)),
+        "str_val_i32" | "str_val_f32" => {
+            format!("System.Val({}, {}, {})", a(0), a(1), a(2))
+        }
+        "str_from_u8_array" => format!("rt_str_from_dyn_u8({})", a(0)),
+        _ => {
+            if args.is_empty() {
+                format!("{name}()")
+            } else {
+                format!("{name}({})", args.join(", "))
+            }
+        }
     }
 }
 

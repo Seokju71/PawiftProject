@@ -15,12 +15,14 @@ module raylib;
 // ---------------------------------------------------------------------------
 
 @pub
+@repr(C)
 struct Vector2 {
   x: f32;
   y: f32;
 }
 
 @pub
+@repr(C)
 struct Vector3 {
   x: f32;
   y: f32;
@@ -28,6 +30,7 @@ struct Vector3 {
 }
 
 @pub
+@repr(C)
 struct Vector4 {
   x: f32;
   y: f32;
@@ -36,6 +39,7 @@ struct Vector4 {
 }
 
 @pub
+@repr(C)
 struct Color {
   r: u8;
   g: u8;
@@ -44,6 +48,7 @@ struct Color {
 }
 
 @pub
+@repr(C)
 struct Rectangle {
   x: f32;
   y: f32;
@@ -52,6 +57,7 @@ struct Rectangle {
 }
 
 @pub
+@repr(C)
 struct Camera2D {
   offset: Vector2;
   target: Vector2;
@@ -60,6 +66,7 @@ struct Camera2D {
 }
 
 @pub
+@repr(C)
 struct Camera3D {
   position: Vector3;
   target: Vector3;
@@ -69,6 +76,7 @@ struct Camera3D {
 }
 
 @pub
+@repr(C)
 struct Texture2D {
   id: u32;
   width: i32;
@@ -78,6 +86,7 @@ struct Texture2D {
 }
 
 @pub
+@repr(C)
 struct Image {
   data: Ptr<u8>;
   width: i32;

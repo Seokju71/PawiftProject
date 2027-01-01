@@ -43,7 +43,7 @@ cargo build --release
 | :--- | :--- |
 | `pawift init [name] [--lib]` | `pawift.toml`과 `src/main.sw`(또는 `src/lib.sw`) 프로젝트 생성 |
 | `pawift run [file.sw] [-- args...]` | 디버그(`RealtimeGuard` 활성) 빌드 후 즉시 실행 |
-| `pawift build [file.sw] [--debug\|--release\|--guard\|--emit-pas\|-I <dir>\|-o <path>\|-v]` | 네이티브 바이너리 빌드(`--emit-pas`는 `.pas`만 생성, `--guard`는 릴리스에서도 `-dS2P_RT_GUARD` 유지) |
+| `pawift build [file.sw] [--debug\|--release\|--guard\|--emit-pas\|--emit-header <file.h>\|-I <dir>\|-o <path>\|-v]` | 네이티브 바이너리 빌드(`--emit-pas`는 `.pas`만 생성, `--emit-header`는 `@export`/`@repr(C)`용 C99 헤더 생성, `--guard`는 릴리스에서도 `-dS2P_RT_GUARD` 유지) |
 | `pawift check [file.sw] [-I <dir>]` | 타입 검사 및 `@realtime` effect 검사만 수행 |
 | `pawift test [file.sw]` | `.sw` 테스트 파일들을 `RealtimeGuard`와 함께 실행 |
 | `pawift fmt [--check] [path]` | 소스 포매팅(2-space 들여쓰기, CRLF/trailing 공백 정리, 멀티라인 문자열·`@pas` 블록 원문 보존) |
@@ -52,7 +52,9 @@ cargo build --release
 | `pawift install [--prefix <dir>] [--no-symlink]` | 컴파일러·런타임·표준 라이브러리 설치 |
 | `pawift version` / `pawift help` | 버전 / 도움말 |
 
-- 단일 파일 빌드(`pawift build hello.sw`)는 실행 파일 `hello`를 소스 폴더에 바로 생성하고, 중간 산출물(`.pas`, `.o`, `.ppu`)은 같은 폴더의 `.pawift/` 안에 격리한다.
+- 단일 파일 빌드(`pawift build hello.sw`)는 실행 파일 `hello`를 소스 폴더에 바로 생성하고, 중간 산출물(`.pas`, `.o`, `.ppu`, `build-manifest`)은 같은 폴더의 `.pawift/` 안에 격리한다.
+- `.pawift/build-manifest`는 Pawift/FPC 버전, debug/release/guard 옵션, include 경로, 런타임 해시, 유닛별 방출 `.pas` 해시와 프로젝트 의존성을 기록한다. 옵션/런타임/유닛이 바뀌면 역의존 유닛까지 `.ppu`/`.o`를 무효화하며, 빌드 실패 시에는 갱신하지 않는다.
+- FPC 진단은 Emitter가 생성한 구조적 소스맵(패스칼 줄 범위 → `.sw` span)으로 원본 파일·줄·컬럼에 역매핑하고, 매핑이 없는 컴파일러 보일러플레이트만 함수명/줄 매칭 폴백을 쓴다.
 - FPC 플래그와 `-CfSSE42` 조건은 [runtime-constraints.md](runtime-constraints.md)를 따른다.
 
 ## 4. 다중 유닛과 모듈
@@ -99,10 +101,11 @@ make release    # cargo build --release → target/release/pawift
 make install    # 릴리스 빌드 후 ~/.pawift 설치 (PREFIX=<dir> 가능)
 make test       # cargo test (전체 Rust + FPC 테스트)
 make examples   # examples/ 샘플 전체 실행
+make snake      # raylib 인터랙티브 스네이크 예제 실행
 make vsix       # VS Code .vsix와 TextMate 문법 재빌드
 make clean      # cargo clean 및 .pawift 산출물 삭제
 ```
 
 - 특정 테스트만: `cargo test --test borrow --test stage7`
-- `make examples`가 실행하는 샘플 목록: `examples/ex01_basics_control.sw`, `ex02_struct_generics_ext.sw`, `ex03_interface_dyn_fn.sw`, `ex04_optional_result.sw`, `ex05_realtime_dsp.sw`, `ex06_cold_bridge.sw`, `ex07_multiunit/main.sw`, `ex08_strings.sw`, `ex09_dsp_preset_parser.sw`, `ex10_math_dsp.sw`, `ex11_topaz_features.sw` (실행 후 `examples/.pawift` 및 `examples/ex07_multiunit/.pawift` 삭제).
+- `make examples`가 실행하는 샘플 목록: `examples/ex01_basics_control.sw`, `ex02_struct_generics_ext.sw`, `ex03_interface_dyn_fn.sw`, `ex04_optional_result.sw`, `ex05_realtime_dsp.sw`, `ex06_cold_bridge.sw`, `ex07_multiunit/main.sw`, `ex08_strings.sw`, `ex09_dsp_preset_parser.sw`, `ex10_math_dsp.sw`, `ex11_topaz_features.sw` (실행 후 `examples/.pawift` 및 `examples/ex07_multiunit/.pawift` 삭제). `examples/ex12_raylib_snake.sw`는 창을 띄우는 인터랙티브 예제라 `make examples`에서 제외되며 `make snake`(또는 `pawift run examples/ex12_raylib_snake.sw`)로 실행한다.
 - `make vsix`는 `editors/vscode/syntaxes/pawift.tmLanguage.json`을 읽어 `editors/textmate/Pawift.tmbundle/Syntaxes/Pawift.tmLanguage`를 갱신하고 `editors/vscode/build-vsix.py`를 실행한다.

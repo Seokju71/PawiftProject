@@ -73,6 +73,8 @@ pub struct StructDef {
     /// name the type and call its public methods but cannot construct it with
     /// a struct literal or read/write its fields.
     pub is_opaque: bool,
+    /// `@repr(C)`: C ABI record layout and C-compatible field types.
+    pub is_repr_c: bool,
 }
 
 #[derive(Debug, Clone)]

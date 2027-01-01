@@ -1,5 +1,5 @@
 // Standard library: Cross-platform zero-dependency hybrid math & DSP module
-// All functions are @realtime safe (zero heap allocation, domain-guarded against FPC exceptions).
+// All functions are @realtime safe (zero heap allocation, domain-guarded).
 module math;
 
 @pub const PI_F32: f32 = 3.14159265f32;
@@ -10,6 +10,72 @@ module math;
 
 @pub const PI_F64: f64 = 3.14159265358979323846f64;
 @pub const TAU_F64: f64 = 6.28318530717958647692f64;
+
+// Compiler intrinsics (no @pas blocks in the stdlib).
+@intrinsic("math_sqrt_f32")
+@effect(none)
+@realtime
+func intrinsic_math_sqrt_f32(x: f32) -> f32;
+
+@intrinsic("math_sqrt_f64")
+@effect(none)
+@realtime
+func intrinsic_math_sqrt_f64(x: f64) -> f64;
+
+@intrinsic("math_trunc_f32")
+@effect(none)
+@realtime
+func intrinsic_math_trunc_f32(x: f32) -> f32;
+
+@intrinsic("math_trunc_f64")
+@effect(none)
+@realtime
+func intrinsic_math_trunc_f64(x: f64) -> f64;
+
+@intrinsic("math_sin_f32")
+@effect(none)
+@realtime
+func intrinsic_math_sin_f32(x: f32) -> f32;
+
+@intrinsic("math_sin_f64")
+@effect(none)
+@realtime
+func intrinsic_math_sin_f64(x: f64) -> f64;
+
+@intrinsic("math_cos_f32")
+@effect(none)
+@realtime
+func intrinsic_math_cos_f32(x: f32) -> f32;
+
+@intrinsic("math_cos_f64")
+@effect(none)
+@realtime
+func intrinsic_math_cos_f64(x: f64) -> f64;
+
+@intrinsic("math_atan_f32")
+@effect(none)
+@realtime
+func intrinsic_math_atan_f32(x: f32) -> f32;
+
+@intrinsic("math_exp_f32")
+@effect(none)
+@realtime
+func intrinsic_math_exp_f32(x: f32) -> f32;
+
+@intrinsic("math_exp_f64")
+@effect(none)
+@realtime
+func intrinsic_math_exp_f64(x: f64) -> f64;
+
+@intrinsic("math_ln_f32")
+@effect(none)
+@realtime
+func intrinsic_math_ln_f32(x: f32) -> f32;
+
+@intrinsic("math_ln_f64")
+@effect(none)
+@realtime
+func intrinsic_math_ln_f64(x: f64) -> f64;
 
 // --- 1. Basic Hardware Operations ---
 
@@ -42,11 +108,7 @@ func abs_i32(x: i32) -> i32 {
 @realtime
 func sqrt_f32(x: f32) -> f32 {
   if x <= 0.0f32 { return 0.0f32; }
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Sqrt(Double(x)));
-  }
-  return out;
+  return intrinsic_math_sqrt_f32(x);
 }
 
 @pub
@@ -54,22 +116,14 @@ func sqrt_f32(x: f32) -> f32 {
 @realtime
 func sqrt_f64(x: f64) -> f64 {
   if x <= 0.0f64 { return 0.0f64; }
-  var out: f64 = 0.0f64;
-  @pas {
-    out := System.Sqrt(x);
-  }
-  return out;
+  return intrinsic_math_sqrt_f64(x);
 }
 
 @pub
 @inline
 @realtime
 func trunc_f32(x: f32) -> f32 {
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Int(Double(x)));
-  }
-  return out;
+  return intrinsic_math_trunc_f32(x);
 }
 
 @pub
@@ -102,11 +156,7 @@ func round_f32(x: f32) -> f32 {
 @inline
 @realtime
 func trunc_f64(x: f64) -> f64 {
-  var out: f64 = 0.0f64;
-  @pas {
-    out := System.Int(x);
-  }
-  return out;
+  return intrinsic_math_trunc_f64(x);
 }
 
 @pub
@@ -140,21 +190,13 @@ func round_f64(x: f64) -> f64 {
 @pub
 @realtime
 func sin_f32(x: f32) -> f32 {
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Sin(Double(x)));
-  }
-  return out;
+  return intrinsic_math_sin_f32(x);
 }
 
 @pub
 @realtime
 func cos_f32(x: f32) -> f32 {
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Cos(Double(x)));
-  }
-  return out;
+  return intrinsic_math_cos_f32(x);
 }
 
 @pub
@@ -171,11 +213,7 @@ func tan_f32(x: f32) -> f32 {
 @pub
 @realtime
 func atan_f32(x: f32) -> f32 {
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.ArcTan(Double(x)));
-  }
-  return out;
+  return intrinsic_math_atan_f32(x);
 }
 
 @pub
@@ -197,22 +235,14 @@ func atan2_f32(y: f32, x: f32) -> f32 {
 @realtime
 func exp_f32(x: f32) -> f32 {
   let clamped: f32 = clamp(x, -88.0f32, 88.0f32);
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Exp(Double(clamped)));
-  }
-  return out;
+  return intrinsic_math_exp_f32(clamped);
 }
 
 @pub
 @realtime
 func ln_f32(x: f32) -> f32 {
   if x <= 0.0f32 { return -88.0f32; }
-  var out: f32 = 0.0f32;
-  @pas {
-    out := Single(System.Ln(Double(x)));
-  }
-  return out;
+  return intrinsic_math_ln_f32(x);
 }
 
 @pub
@@ -243,35 +273,27 @@ func tanh_f32(x: f32) -> f32 {
 @pub
 @realtime
 func sin_f64(x: f64) -> f64 {
-  var out: f64 = 0.0f64;
-  @pas { out := System.Sin(x); }
-  return out;
+  return intrinsic_math_sin_f64(x);
 }
 
 @pub
 @realtime
 func cos_f64(x: f64) -> f64 {
-  var out: f64 = 0.0f64;
-  @pas { out := System.Cos(x); }
-  return out;
+  return intrinsic_math_cos_f64(x);
 }
 
 @pub
 @realtime
 func exp_f64(x: f64) -> f64 {
   let clamped: f64 = clamp(x, -700.0f64, 700.0f64);
-  var out: f64 = 0.0f64;
-  @pas { out := System.Exp(clamped); }
-  return out;
+  return intrinsic_math_exp_f64(clamped);
 }
 
 @pub
 @realtime
 func ln_f64(x: f64) -> f64 {
   if x <= 0.0f64 { return -700.0f64; }
-  var out: f64 = 0.0f64;
-  @pas { out := System.Ln(x); }
-  return out;
+  return intrinsic_math_ln_f64(x);
 }
 
 @pub

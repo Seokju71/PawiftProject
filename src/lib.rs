@@ -2,6 +2,8 @@ pub mod ast;
 pub mod diag;
 pub mod emit;
 pub mod fmt;
+pub mod header;
+pub mod intrinsics;
 pub mod ir;
 pub mod lower;
 pub mod lexer;
@@ -32,6 +34,8 @@ pub fn compile_source(unit_name: &str, src: &str, emit_code: bool) -> CompileOut
 
     let parse_out = parser::parse(lex_out.tokens);
     diags.extend(parse_out.diags);
+    let (program, cfg_diags) = parser::apply_cfg(parse_out.program, &interner);
+    diags.extend(cfg_diags);
 
     if diags.iter().any(|d| d.severity == Severity::Error) {
         return CompileOutput {
@@ -40,7 +44,7 @@ pub fn compile_source(unit_name: &str, src: &str, emit_code: bool) -> CompileOut
         };
     }
 
-    let checked = typecheck::check(&parse_out.program, &interner);
+    let checked = typecheck::check(&program, &interner);
     diags.extend(checked.diags.iter().cloned());
 
     if diags.iter().any(|d| d.severity == Severity::Error) || !emit_code {
@@ -50,8 +54,7 @@ pub fn compile_source(unit_name: &str, src: &str, emit_code: bool) -> CompileOut
         };
     }
 
-    let actual_name = parse_out
-        .program
+    let actual_name = program
         .decls
         .iter()
         .find_map(|d| match d {
@@ -60,7 +63,7 @@ pub fn compile_source(unit_name: &str, src: &str, emit_code: bool) -> CompileOut
         })
         .unwrap_or_else(|| unit_name.to_string());
 
-    let unit_ir = lower::lower(&actual_name, &parse_out.program, &checked, &interner);
+    let unit_ir = lower::lower(&actual_name, &program, &checked, &interner);
     let pascal = emit::emit(&unit_ir, &interner);
     CompileOutput {
         pascal: Some(pascal),

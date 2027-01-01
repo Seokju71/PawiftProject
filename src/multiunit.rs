@@ -16,6 +16,9 @@ use crate::typecheck::{
 
 pub struct ProjectOutput {
     pub units: Vec<(String, String)>, // (unit_name, emitted_pascal) in topological order
+    pub source_maps: HashMap<String, emit::SourceMap>,
+    pub unit_deps: HashMap<String, Vec<String>>,
+    pub c_headers: HashMap<String, String>,
     pub diags: Vec<(String, Diag)>,   // (unit_name, diag)
 }
 
@@ -291,11 +294,15 @@ where
         for d in parse_out.diags {
             diags.push((unit_name.to_string(), d));
         }
+        let (program, cfg_diags) = parser::apply_cfg(parse_out.program, interner);
+        for d in cfg_diags {
+            diags.push((unit_name.to_string(), d));
+        }
 
         // Check `module X;` matches unit stem (E0443) & collect `import`
         let mut imports: Vec<(String, Span)> = Vec::new();
         let mut seen_imp: HashSet<String> = HashSet::new();
-        for decl in &parse_out.program.decls {
+        for decl in &program.decls {
             match decl {
                 Decl::Module { name, span } => {
                     let mod_name = interner.resolve(*name);
@@ -349,7 +356,7 @@ where
             unit_name.to_string(),
             ParsedUnit {
                 name: unit_name.to_string(),
-                program: parse_out.program,
+                program,
                 imports: imp_names,
             },
         );
@@ -372,6 +379,9 @@ where
     if diags.iter().any(|(_, d)| d.severity == Severity::Error) {
         return ProjectOutput {
             units: Vec::new(),
+            source_maps: HashMap::new(),
+            unit_deps: HashMap::new(),
+            c_headers: HashMap::new(),
             diags,
         };
     }
@@ -528,6 +538,9 @@ where
     // mangled-name uniqueness (U2, E0444).
     let mut global_pub_mangled: HashMap<String, String> = HashMap::new(); // lower(mangled) -> unit_name
     let mut emitted_units: Vec<(String, String)> = Vec::new();
+    let mut source_maps: HashMap<String, emit::SourceMap> = HashMap::new();
+    let mut unit_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut c_headers: HashMap<String, String> = HashMap::new();
     for uname in &topo_order {
         let pu = &parsed[uname];
         let checked = &checked_map[uname];
@@ -614,13 +627,28 @@ where
             let opts = EmitOptions {
                 use_visibility: true,
             };
-            let pas = emit::emit_with_options(unit_ir, &interner, &opts);
-            emitted_units.push((unit_ir.name.clone(), pas));
+            let out = emit::emit_with_source_map(unit_ir, &interner, &opts);
+            emitted_units.push((unit_ir.name.clone(), out.code));
+            source_maps.insert(unit_ir.name.clone(), out.source_map);
+            let mut deps: Vec<String> = Vec::new();
+            for dep in unit_ir.imports.iter().chain(unit_ir.alias_uses.iter()) {
+                if !deps.contains(dep) {
+                    deps.push(dep.clone());
+                }
+            }
+            unit_deps.insert(unit_ir.name.clone(), deps);
+            c_headers.insert(
+                unit_ir.name.clone(),
+                crate::header::emit_c_header_body(unit_ir, &interner),
+            );
         }
     }
 
     ProjectOutput {
         units: emitted_units,
+        source_maps,
+        unit_deps,
+        c_headers,
         diags,
     }
 }

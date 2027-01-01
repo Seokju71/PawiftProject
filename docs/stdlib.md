@@ -61,7 +61,7 @@
 ## 3. 벤더 바인딩 (`lib/vendor/`)
 
 - **`import raylib;`** (`@cold`/Io, raylib 5.x C ABI): 게임·그래픽 라이브러리 raylib 래퍼. `@extern(name: ..., lib: "raylib", cc: cdecl)` + `@effect(io)`로 선언되어 생성 Pascal에 `{$linklib raylib}`가 들어가며, `@realtime`에서 호출하면 `E0301`이다. 시스템에 raylib 개발 라이브러리(`libraylib-dev` 등)가 설치되어 있어야 링크된다.
-  - 타입(C 레이아웃 호환): `Vector2`, `Vector3`, `Vector4`, `Color`, `Rectangle`, `Camera2D`, `Camera3D`, `Texture2D`, `Image`
+  - 타입(`@repr(C)` C 레이아웃 호환): `Vector2`, `Vector3`, `Vector4`, `Color`, `Rectangle`, `Camera2D`, `Camera3D`, `Texture2D`, `Image`
   - 상수: `FLAG_*`(윈도 플래그), `LOG_*`, `CAMERA_*`, `MOUSE_BUTTON_*`, `MOUSE_CURSOR_*`, `KEY_*`(문자/숫자/기능/방향/수정 키)
   - 윈도: `init_window`, `close_window`, `window_should_close`, `is_window_ready`, `is_window_fullscreen`, `is_window_resized`, `toggle_fullscreen`, `set_window_title`, `set_window_size`, `set_window_position`, `set_window_min_size`, `set_config_flags`, `set_exit_key`, `set_target_fps`, `get_fps`, `get_frame_time`, `get_time`, `get_screen_width`, `get_screen_height`, `set_trace_log_level`, `take_screenshot`, 모니터/윈도 위치·DPI 함수
   - 입력: `is_key_pressed/_repeat/_down/_released`, `get_char_pressed`, `is_mouse_button_pressed/_down/_released`, `get_mouse_position`, `get_mouse_delta`, `get_mouse_wheel_move`, `show_cursor`, `hide_cursor`, `set_mouse_cursor`

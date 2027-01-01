@@ -1,44 +1,48 @@
 // Standard library: @realtime lock-free atomics, SPSC RingBufferF32, and MPSC MpscRingBufferF32
 module sync;
 
+@intrinsic("rt_atomic_load_i32")
+@effect(none)
+@realtime
+func intrinsic_atomic_load_i32(target: inout i32) -> i32;
+
+@intrinsic("rt_atomic_store_i32")
+@effect(none)
+@realtime
+func intrinsic_atomic_store_i32(target: inout i32, val: i32);
+
+@intrinsic("rt_atomic_add_i32")
+@effect(none)
+@realtime
+func intrinsic_atomic_add_i32(target: inout i32, delta: i32) -> i32;
+
+@intrinsic("rt_atomic_cas_i32")
+@effect(none)
+@realtime
+func intrinsic_atomic_cas_i32(target: inout i32, expected: i32, desired: i32) -> bool;
+
 @pub
 @realtime
 func atomic_load_i32(target: inout i32) -> i32 {
-  var out: i32 = 0;
-  @pas {
-    System.ReadBarrier;
-    out := System.InterlockedExchangeAdd(target, 0);
-  }
-  return out;
+  return intrinsic_atomic_load_i32(&target);
 }
 
 @pub
 @realtime
 func atomic_store_i32(target: inout i32, val: i32) {
-  @pas {
-    System.WriteBarrier;
-    System.InterlockedExchange(target, val);
-  }
+  intrinsic_atomic_store_i32(&target, val);
 }
 
 @pub
 @realtime
 func atomic_add_i32(target: inout i32, delta: i32) -> i32 {
-  var prev: i32 = 0;
-  @pas {
-    prev := System.InterlockedExchangeAdd(target, delta);
-  }
-  return prev;
+  return intrinsic_atomic_add_i32(&target, delta);
 }
 
 @pub
 @realtime
 func atomic_cas_i32(target: inout i32, expected: i32, desired: i32) -> bool {
-  var prev: i32 = 0;
-  @pas {
-    prev := System.InterlockedCompareExchange(target, desired, expected);
-  }
-  return prev == expected;
+  return intrinsic_atomic_cas_i32(&target, expected, desired);
 }
 
 // 1024-slot lock-free SPSC audio sample ring buffer (mask = 1023)

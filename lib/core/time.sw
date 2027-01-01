@@ -1,36 +1,35 @@
-// Standard library: Cross-platform monotonic clock & sleep using @pas_uses
+// Standard library: Cross-platform monotonic clock & sleep
 module time;
 
-@pas_uses("unix:BaseUnix", "unix:Unix", "windows:Windows", "SysUtils");
+@intrinsic("rt_monotonic_ms")
+@effect(none)
+@realtime
+func intrinsic_monotonic_ms() -> u64;
+
+@intrinsic("rt_monotonic_us")
+@effect(none)
+@realtime
+func intrinsic_monotonic_us() -> u64;
+
+@intrinsic("rt_sleep_ms")
+@effect(none)
+@cold
+func intrinsic_sleep_ms(ms: u32);
 
 @pub
 @realtime
 func monotonic_ms() -> u64 {
-  var out: u64 = 0;
-  @pas {
-    out := QWord(SysUtils.GetTickCount64);
-  }
-  return out;
+  return intrinsic_monotonic_ms();
 }
 
 @pub
 @realtime
 func monotonic_us() -> u64 {
-  var out: u64 = 0;
-  @pas {
-    {$ifdef unix}
-    out := QWord(SysUtils.GetTickCount64) * 1000;
-    {$else}
-    out := QWord(SysUtils.GetTickCount64) * 1000;
-    {$endif}
-  }
-  return out;
+  return intrinsic_monotonic_us();
 }
 
 @pub
 @cold
 func sleep_ms(ms: u32) {
-  @pas {
-    SysUtils.Sleep(ms);
-  }
+  intrinsic_sleep_ms(ms);
 }

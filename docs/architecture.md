@@ -49,7 +49,7 @@ src/        Rust 컴파일러 (lexer, parser, typecheck, ir/lower, emit, multiun
 runtime/    s2p_rt.pas — 런타임 (Arena, Span/DynArray 헬퍼, 수치 가드, RealtimeGuard)
 lib/core/   표준 라이브러리 .sw 모듈 (math, str, sync, time, rand, fixed_str, fixed_map, vec, map, params, test, fs)
 lib/vendor/ 서드파티 C 라이브러리 바인딩 (raylib 등)
-examples/   실행 가능한 샘플 11개
+examples/   실행 가능한 샘플 12개
 tests/      골든·부정·E2E 테스트 (단계별: borrow, aliasing, dyn_lifetime, concurrency, stage5~7 등)
 editors/    VS Code 확장 및 TextMate/Geany 문법 (`make vsix`)
 spec/       언어 설계 원본 자료
