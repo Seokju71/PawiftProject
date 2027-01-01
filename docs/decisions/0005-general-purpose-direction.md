@@ -40,7 +40,9 @@ Pawift는 `@realtime`(Track A)과 일반/`@cold`(Track B) 투트랙, 정적 effe
 - `Result`를 FPC 비변형 레코드(`IsOk`/`Ok_`/`Err_`)로 변경하고 생성자를 `Default(T)` 초기화하도록 수정 → `Result<String, E>` 등 관리형 payload 지원. `size_of`도 새 레이아웃에 맞춤.
 - 다중 유닛 구조적 타입 별칭(`Result`/`Optional`/`Span`/`Ptr`/고정·동적 배열/함수 포인터)에 전역 소유자 규칙 도입: 먼저 필요한 유닛이 선언하고 이후 유닛은 재선언을 건너뛰고 `uses`에 소유자를 추가(전이 의존 포함). `lib/fs.sw`를 `Result<String, IoError>` API로 되돌림.
 - 테스트: `tests/multiunit.rs::mu_cross_unit_managed_result_type_identity`(직접/전이 유닛 + 관리형 Result 반환·로컬 생성, FPC 실행까지), `tests/fs.rs` Result 기반으로 갱신.
-- 다음 작업: `?` 전파 연산자 설계, 교차 유닛 const-generic struct 모노/메서드, 그 후 Phase 1 제네릭 타입(`Box<T>`)·컬렉션.
+- `?` 전파 연산자 구현: `Result<T,E>`(같은 오류 타입 반환 함수)와 `T?`(Optional 반환 함수)에서 성공/`some` 값 추출, 실패 시 `err(e)`/`none`으로 조기 반환. `&&`/`||`/`??` 우변은 `E0403`으로 금지. `@realtime`·조기 반환 시 `defer` 정리 지원. 테스트 `tests/try_propagate.rs`(5개).
+- typed IR 도입 범위 결정: [0006-typed-ir-scope.md](0006-typed-ir-scope.md).
+- 다음 작업: Phase 1a typed HIR/MIR 구현(교차 유닛 const-generic struct 모노/메서드 포함), 그 후 Phase 1 제네릭 타입(`Box<T>`)·컬렉션.
 
 ## 결과와 주의점
 

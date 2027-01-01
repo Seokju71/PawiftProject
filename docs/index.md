@@ -32,6 +32,7 @@
 | [decisions/0003-l13-grammar-diet.md](decisions/0003-l13-grammar-diet.md) | L13 Grammar Diet로 폐기된 문법 목록 | v0.1.0 | 이력 / 현재 구현 스펙 아님 |
 | [decisions/0004-legacy-c-abi-syntax.md](decisions/0004-legacy-c-abi-syntax.md) | 구 MANUAL의 폐기된 C ABI 문법 | v0.1.0 | 이력 / 현재 구현 스펙 아님 |
 | [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md) | 범용 언어 방향 결정과 Phase 0 핸드오프 | v0.1.0 | 결정 기록 / 구현 규범 아님 |
+| [decisions/0006-typed-ir-scope.md](decisions/0006-typed-ir-scope.md) | typed HIR/MIR 도입 범위 결정 | v0.1.0 | 결정 기록 / 구현 규범 아님 |
 | [decisions/history.md](decisions/history.md) | 완료 단계 이력과 과거 상태 스냅샷 | v0.1.0 | 이력 / 현재 구현 스펙 아님 |
 
 ## 보존·리다이렉트 문서

@@ -1522,6 +1522,14 @@ impl Parser {
                         span: sp,
                     };
                 }
+                TokenKind::Question => {
+                    let hi = self.bump().span;
+                    let sp = expr.span().merge(hi);
+                    expr = Expr::Propagate {
+                        operand: Box::new(expr),
+                        span: sp,
+                    };
+                }
                 _ => break,
             }
         }

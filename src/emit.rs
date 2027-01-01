@@ -339,7 +339,10 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            Expr::Unary { operand, .. } | Expr::Cast { expr: operand, .. } | Expr::Unwrap { operand, .. } => {
+            Expr::Unary { operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::Unwrap { operand, .. }
+            | Expr::Propagate { operand, .. } => {
                 self.collect_byte_strs_in_expr(operand, const_lines);
             }
             Expr::Binary { lhs, rhs, .. } => {
@@ -1891,6 +1894,7 @@ impl<'a> Emitter<'a> {
             struct_sym,
             is_ext_method,
             is_realtime,
+            ret_ty: ret_ty.clone(),
             locals: Vec::new(),
             seen_locals: HashSet::new(),
             local_counts: HashMap::new(),
@@ -1973,6 +1977,7 @@ struct FnEmitter<'a> {
     struct_sym: Option<Sym>,
     is_ext_method: bool,
     is_realtime: bool,
+    ret_ty: Type,
     locals: Vec<(String, Type)>,
     seen_locals: HashSet<Sym>,
     local_counts: HashMap<Sym, usize>,
@@ -3240,6 +3245,47 @@ impl<'a> FnEmitter<'a> {
                 let s = self.emit_expr(operand, depth, pre);
                 let _ = writeln!(self.body, "{ind}if not {s}.present then rt_trap;");
                 format!("{s}.value")
+            }
+            Expr::Propagate { operand, .. } => {
+                let ind = Self::indent(depth);
+                let operand_ty = self.emitter.expr_type(operand.span());
+                let inner = self.emit_expr(operand, depth, pre);
+                let tmp = self.get_temp(operand_ty.clone());
+                let _ = writeln!(self.body, "{ind}{tmp} := {inner};");
+                match (&operand_ty, &self.ret_ty) {
+                    (
+                        Type::Result { ok, .. },
+                        Type::Result { .. },
+                    ) => {
+                        let ret_ty = self.ret_ty.clone();
+                        let ret_alias = ret_ty.pascal_type(self.emitter.interner);
+                        let _ = writeln!(self.body, "{ind}if not {tmp}.IsOk then begin");
+                        let _ = writeln!(
+                            self.body,
+                            "{ind}  Result := {ret_alias}_err({tmp}.Err_);"
+                        );
+                        if self.is_realtime {
+                            self.emit_defers_from(0, depth + 1);
+                        }
+                        let _ = writeln!(self.body, "{ind}  Exit;");
+                        let _ = writeln!(self.body, "{ind}end;");
+                        let _ = ok;
+                        format!("{tmp}.Ok_")
+                    }
+                    (Type::Optional(_), Type::Optional(_)) => {
+                        let ret_ty = self.ret_ty.clone();
+                        let ret_alias = ret_ty.pascal_type(self.emitter.interner);
+                        let _ = writeln!(self.body, "{ind}if not {tmp}.present then begin");
+                        let _ = writeln!(self.body, "{ind}  Result := {ret_alias}_none;");
+                        if self.is_realtime {
+                            self.emit_defers_from(0, depth + 1);
+                        }
+                        let _ = writeln!(self.body, "{ind}  Exit;");
+                        let _ = writeln!(self.body, "{ind}end;");
+                        format!("{tmp}.value")
+                    }
+                    _ => format!("{tmp}"),
+                }
             }
             Expr::FnLit { span, .. } => {
                 let name = &self.emitter.checked.fn_lit_names[&(span.lo, span.hi)];

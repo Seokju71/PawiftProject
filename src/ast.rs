@@ -481,6 +481,11 @@ pub enum Expr {
         operand: Box<Expr>,
         span: Span,
     },
+    /// Postfix `?`: unwrap Ok/some or return the error/none from the enclosing function.
+    Propagate {
+        operand: Box<Expr>,
+        span: Span,
+    },
     FnLit {
         params: Vec<Param>,
         ret: Option<TypeExpr>,
@@ -509,6 +514,7 @@ impl Expr {
             | Expr::ArrayLit { span, .. }
             | Expr::Cast { span, .. }
             | Expr::Unwrap { span, .. }
+            | Expr::Propagate { span, .. }
             | Expr::FnLit { span, .. }
             | Expr::Error(span) => *span,
         }

@@ -2868,7 +2868,9 @@ impl<'a> TypeChecker<'a> {
                 .map(|e| self.independent_effects(e, scopes))
                 .sum(),
             Expr::Cast { expr, .. } => self.independent_effects(expr, scopes),
-            Expr::Unwrap { operand, .. } => self.independent_effects(operand, scopes),
+            Expr::Unwrap { operand, .. } | Expr::Propagate { operand, .. } => {
+                self.independent_effects(operand, scopes)
+            }
             Expr::StrInterp { parts, .. } => parts
                 .iter()
                 .map(|p| match p {
@@ -4268,6 +4270,13 @@ impl<'a> TypeChecker<'a> {
                 BinOp::And | BinOp::Or => {
                     self.check_expr(lhs, &Type::Bool, scopes);
                     self.check_expr(rhs, &Type::Bool, scopes);
+                    if expr_contains_propagate(rhs) {
+                        self.error(
+                            "E0403",
+                            "'?' cannot appear in the right-hand side of '&&'/'||' (early return would be unconditional)",
+                            *span,
+                        );
+                    }
                     self.record_expr_ty(*span, Type::Bool)
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
@@ -4366,6 +4375,13 @@ impl<'a> TypeChecker<'a> {
                     match tl {
                         Type::Optional(inner) => {
                             self.check_expr(rhs, &inner, scopes);
+                            if expr_contains_propagate(rhs) {
+                                self.error(
+                                    "E0403",
+                                    "'?' cannot appear in the right-hand side of '??' (early return would be unconditional)",
+                                    *span,
+                                );
+                            }
                             self.record_expr_ty(*span, *inner)
                         }
                         Type::Error => Type::Error,
@@ -4389,6 +4405,49 @@ impl<'a> TypeChecker<'a> {
                         self.error(
                             "E0403",
                             format!("'!' requires Optional operand, found '{other}'"),
+                            *span,
+                        );
+                        Type::Error
+                    }
+                }
+            }
+            Expr::Propagate { operand, span } => {
+                let t = self.infer_expr(operand, scopes);
+                let ret = self.current_ret.clone();
+                match t {
+                    Type::Result { ok, err } => match ret {
+                        Type::Result { err: ret_err, .. } if ret_err == err => {
+                            self.record_expr_ty(*span, *ok)
+                        }
+                        _ => {
+                            self.error(
+                                "E0403",
+                                format!(
+                                    "'?' on Result<{ok}, {err}> requires the enclosing function to return Result<_, {err}>"
+                                ),
+                                *span,
+                            );
+                            Type::Error
+                        }
+                    },
+                    Type::Optional(inner) => match ret {
+                        Type::Optional(_) => self.record_expr_ty(*span, *inner),
+                        _ => {
+                            self.error(
+                                "E0403",
+                                format!(
+                                    "'?' on Optional<{inner}> requires the enclosing function to return an Optional type"
+                                ),
+                                *span,
+                            );
+                            Type::Error
+                        }
+                    },
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error(
+                            "E0403",
+                            format!("'?' requires Result or Optional operand, found '{other}'"),
                             *span,
                         );
                         Type::Error
@@ -6201,6 +6260,33 @@ fn pas_written_roots(code: &str) -> Vec<String> {
     out
 }
 
+fn expr_contains_propagate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Propagate { .. } => true,
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::Unwrap { operand, .. }
+        | Expr::Index { base: operand, .. }
+        | Expr::Member { base: operand, .. } => expr_contains_propagate(operand),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_contains_propagate(lhs) || expr_contains_propagate(rhs)
+        }
+        Expr::Call { callee, args, .. } => {
+            expr_contains_propagate(callee)
+                || args.iter().any(|a| expr_contains_propagate(&a.value))
+        }
+        Expr::Range { start, end, .. } => {
+            expr_contains_propagate(start) || expr_contains_propagate(end)
+        }
+        Expr::ArrayLit { elems, .. } => elems.iter().any(expr_contains_propagate),
+        Expr::StrInterp { parts, .. } => parts.iter().any(|p| match p {
+            StrInterpPart::Expr { expr, .. } => expr_contains_propagate(expr),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Collect every `Ident` use (name, lo offset) in a block, not descending
 /// into `fn` literals (they cannot capture, so their uses are their own).
 fn collect_ident_uses_block(blk: &Block, out: &mut Vec<(Sym, u32)>) {
@@ -6290,7 +6376,9 @@ fn collect_ident_uses_expr(expr: &Expr, out: &mut Vec<(Sym, u32)>) {
             }
         }
         Expr::Cast { expr, .. } => collect_ident_uses_expr(expr, out),
-        Expr::Unwrap { operand, .. } => collect_ident_uses_expr(operand, out),
+        Expr::Unwrap { operand, .. } | Expr::Propagate { operand, .. } => {
+            collect_ident_uses_expr(operand, out)
+        }
         Expr::StrInterp { parts, .. } => {
             for p in parts {
                 if let StrInterpPart::Expr { expr, .. } = p {

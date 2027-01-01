@@ -1,0 +1,47 @@
+# 0006. typed HIR/MIR 도입 범위
+
+> 역할: 범용화 Phase 0의 "typed HIR/MIR 도입 범위 결정" 기록과 후속 구현 핸드오프
+> 기준 버전: v0.1.0 (2027-01-01 결정)
+> 연관 문서: [decisions README](README.md), [0005-general-purpose-direction](0005-general-purpose-direction.md), [architecture](../architecture.md), [status](../status.md)
+
+## 배경
+
+현재 파이프라인은 AST → 타입체커(부수 효과 있는 `CheckedProgram`의 span 키 맵: `expr_types`, `call_targets`, `local_types`, `mono_instances`, `struct_monos`, `mono_method_instances` 등) → 문자열 방출기(`src/emit.rs`)다. Phase 0에서 다음 한계가 실제 버그로 드러났다.
+
+- 방출기가 타입을 쓰기 전에 별도로 다시 수집해야 한다(`collect_array_type`, `type_alias_names`, `res_types`/`opt_types` 맵).
+- 구조적 타입 별칭이 유닛별로 따로 선언되어 동일 소스 타입이 FPC에서 다른 타입이 되었다(Phase 0에서 전역 소유자 규칙으로 임시 해결).
+- const-generic struct의 모노모픽화와 메서드 방출이 "현재 유닛 AST에 struct 선언과 메서드 본문이 존재"한다는 가정에 의존해 교차 유닛에서 실패한다.
+- FPC 의미론(variant record의 관리형 타입 제약, 대소문자 무시, 유닛별 타입 정체성)이 AST 방출 코드에 직접 스며들어 있다.
+
+## 결정
+
+Phase 1에서 **typed HIR/MIR(이하 typed IR)**을 단계적으로 도입한다. 범위는 다음과 같이 제한한다.
+
+1. **Phase 1a — IR 데이터 모델과 하향(lowering)**
+   - 타입체크 이후 AST + `CheckedProgram`을 한 번만 typed IR로 하향한다. IR에는 해소된 호출 대상, 인스턴스화된 제네릭/모노 타입, 구조적 타입 별칭, 유닛 간 의존이 명시적으로 들어간다.
+   - FPC 방출기는 IR만 소비하도록 포팅한다. 기존 타입·효과·borrow 검사는 타입체커에 남기고 IR는 그 결과를 소비한다.
+   - 기존 골든 테스트가 통과해야 하며, 방출 텍스트가 의도치 않게 바뀌면 골든을 갱신하고 이유를 기록한다.
+2. **Phase 1b — 모노모픽화와 유닛 경계 정리**
+   - 제네릭 함수/const-generic struct/메서드의 모노모픽화를 IR 빌더에서 전역 단위로 수행한다. 교차 유닛 const-generic struct의 타입·생성자·메서드 방출을 IR가 담당한다.
+   - 구조적 타입 별칭의 전역 소유자 규칙을 IR 수준으로 흡수해 방출기의 임시 맵/후처리를 제거한다.
+3. **Phase 1c — 후속 백엔드/패스의 기반**
+   - FPC 방출기는 typed IR의 첫 소비자로 유지한다. 이후 C 백엔드 실험과 간단한 최적화 패스는 같은 IR 위에서 수행한다.
+
+### 초기 범위에서 제외
+
+- 최적화 패스, IR 직렬화/외부 ABI, incremental compilation 캐시.
+- effect/borrow 검사 로직의 IR 이전(당분간 타입체커에 유지).
+- 새로운 언어 기능(제네릭 타입 파라미터·클로저 등)은 Phase 1 기능 작업에서 다루며, IR 도입과 동시에 설계하지 않는다.
+
+## 이유와 트레이드오프
+
+- 문자열 방출기 위에 기능을 계속 얹으면 교차 유닛 모노·제네릭 컬렉션·C 백엔드가 모두 같은 구조적 한계에 부딪힌다. Phase 0에서 확인한 실제 결함이 근거다.
+- 전면 재작성 대신 "타입체크 이후 하향 + 기존 방출기 포팅"으로 절단해 테스트 173개를 안전망으로 유지한다.
+- IR을 내부 전용으로 두어 공개 안정성 부담을 피하고, FPC 방출 골든 테스트와 `fpc -Sew` 검증을 유지한다.
+
+## 핸드오프
+
+- Phase 0 완료 기준: `Result` 비변형 레이아웃 + 관리형 payload, 구조적 타입 별칭 전역 소유자 규칙, `?` 전파 연산자.
+- Phase 1a 착수 지점: `src/typecheck.rs`의 `CheckedProgram`/`TypeChecker` 부수 맵 목록, `src/emit.rs`의 타입 수집(`collect_all_types`)와 방출 진입점(`emit_with_options`), `src/multiunit.rs`의 유닛 순환·타입 소유자 맵.
+- 우선 제거 대상: `collect_array_type` 재수집 단계, span 키 맵 조회(`expr_type`, `call_targets`), `struct_monos`/`mono_method_instances`의 유닛 로컬 가정.
+- 검증: `cargo test`(173개), `make examples`(11개), 새 기능 추가 시 골든 갱신 근거 기록.

@@ -64,6 +64,7 @@ var acc: f32 = 0.0;           // 가변 지역 변수 (타입 애노테이션이
 
 - 논리 연산자는 `&&`, `||`, `!`를 사용한다.
 - `for`는 반개방(`..<`)과 폐구간(`...`) 범위를 지원한다.
+- 접미 `?`는 `Result<T, E>`/`T?`를 풀어 `Ok`/`some` 값을 내고, `err`/`none`이면 현재 함수에서 같은 `E`의 `err(..)`/`none`을 반환한다. `&&`/`||`/`??`의 우변처럼 조건부 평가되는 위치에는 쓸 수 없다(`E0403`).
 
 ```swift
 for i: i32 in 0..<8 {
@@ -89,7 +90,7 @@ for i: i32 in 1...4 {
 11. `*` `/` `%` (`/`는 **부동소수점 전용**; 정수 나눗셈은 `idiv(a, b)`)
 12. `as` (명시적 수치 캐스트, 또는 `&x as dyn I`)
 13. 접두 단항: `-`, `!`, `~`, `&` (`inout` 호출 인자, `copy(&dst, src)`, `&x as dyn I`에만 사용)
-14. 접미: `call(...)`, `genericCall<T>(...)`, `index[i]`, `slice[a..<b]`, `field.x`, `method(...)`, `unwrap!`
+14. 접미: `call(...)`, `genericCall<T>(...)`, `index[i]`, `slice[a..<b]`, `field.x`, `method(...)`, `unwrap!`, `propagate?`
 
 ## 4. 정식 문법 (EBNF)
 
@@ -166,7 +167,7 @@ PatternAtom   = "_"
 
 Expr          = CoalesceExpr ;
 (* 우선순위 상승: §3의 ?? → || → && → | → ^ → & → cmp → range → shift → add → mul → as → unary → postfix *)
-PostfixExpr   = PrimaryExpr { CallSuffix | IndexSuffix | MemberSuffix | "!" } ;
+PostfixExpr   = PrimaryExpr { CallSuffix | IndexSuffix | MemberSuffix | "!" | "?" } ;
 CallSuffix    = [ [ "::" ] "<" TypeArg { "," TypeArg } ">" ]
                 "(" [ Arg { "," Arg } ] ")" ;
 Arg           = [ IDENT ":" ] Expr ;
