@@ -69,6 +69,10 @@ pub struct StructDef {
     /// Explicit cross-thread marker attributes (`@send` / `@sync`).
     pub is_send: bool,
     pub is_sync: bool,
+    /// `@opaque`: fields are private to the defining unit; other units may
+    /// name the type and call its public methods but cannot construct it with
+    /// a struct literal or read/write its fields.
+    pub is_opaque: bool,
 }
 
 #[derive(Debug, Clone)]

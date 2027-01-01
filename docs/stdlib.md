@@ -49,6 +49,11 @@
 - **`import fixed_map;`**: 64슬롯 `FixedMapI32F32` (`fixed_map_init`, `@cold` `set`/`freeze`, `@realtime` O(1) `get_or`/`has`).
 - **`import vec;`** (`@cold`): 제네릭 가변 시퀀스 `Vec<T>`와 생성 함수 `vec_new<T>()`. API: `push`, `len`, `is_empty`, `get`, `get_or`, `set`, `clear`, `pop_or`, `contains`, `index_of`, `first_or`, `last_or`, `clone`, `insert`, `remove`. 동적 배열 `[T]`를 백킹하므로 `Alloc` effect를 가지며 `@realtime`에서 호출하면 `E0301`이다. 여러 타입 인스턴스(`Vec<i32>`, `Vec<String>` 등)를 같은 프로그램/교차 유닛에서 모노모픽화해 사용할 수 있다. 생성 예: `var v: Vec<i32> = vec.vec_new::<i32>();`
 - **`import map;`** (`@cold`): 제네릭 삽입 순서 보존 선형 스캔 맵 `Map<K, V>`와 생성 함수 `map_new<K, V>()`. API: `set`, `get_or`, `has`, `len`, `is_empty`, `key_at`, `val_at`, `clear`, `remove`, `clone`. 키 비교는 `K`의 `==`를 사용하며 조회는 O(n)이다(`@realtime` O(1) 조회는 `fixed_map` 사용). `vec`와 마찬가지로 여러 타입 인스턴스를 모노모픽화하며 `@realtime` 호출은 `E0301`이다. 생성 예: `var m: Map<i32, String> = map.map_new::<i32, String>();`
+- **`import params;`** (`@cold` 파서 + `@realtime` 접근자): Parse, Don't Validate용 핵심 DSP 파라미터 타입. 모두 `@opaque`이라 정의 유닛 밖에서 필드 접근·리터럴 생성이 `E0442`로 금지된다.
+  - `sample_rate(hz) -> Result<SampleRate, ParamError>`: `1..=768000` Hz. `SampleRate.hz()` (`@realtime @inline`)
+  - `frame_count(frames) -> Result<FrameCount, ParamError>`: `1..=1048576` 프레임. `FrameCount.frames()` (`@realtime @inline`)
+  - `cutoff_hz(hz, sr: SampleRate) -> Result<CutoffHz, ParamError>`: `0 < hz < sr/2`(Nyquist 미만, NaN/무한대 거부). `CutoffHz.hz()`, `.sample_rate_hz()`, `.normalized()` (`@realtime @inline`)
+  - `ParamError`는 `invalid_sample_rate`/`invalid_frame_count`/`invalid_cutoff` 열거형이다. 검증은 cold 경계에서 한 번 수행하고, `@realtime` DSP에는 검증된 값만 전달한다.
 - **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`. `IoError`는 `open_failed`/`read_failed`/`write_failed` 열거형이다.
 
 ## 3. 수학·동시성 관련 참고

@@ -312,6 +312,7 @@ pub fn check_with_context(
         expr_types: HashMap::new(),
         fn_expr_types: HashMap::new(),
         local_types: HashMap::new(),
+        local_structs: HashSet::new(),
         local_decl_types: HashMap::new(),
         fn_local_decl_types: HashMap::new(),
         rt_funcs: HashSet::new(),
@@ -422,6 +423,7 @@ struct TypeChecker<'a> {
     expr_types: HashMap<(u32, u32), Type>,
     fn_expr_types: HashMap<(FnKey, u32, u32), Type>,
     local_types: HashMap<(FnKey, Sym), Type>,
+    local_structs: HashSet<Sym>,
     local_decl_types: HashMap<(u32, u32), Type>,
     fn_local_decl_types: HashMap<(FnKey, u32, u32), Type>,
     rt_funcs: HashSet<FnKey>,
@@ -479,6 +481,31 @@ impl<'a> TypeChecker<'a> {
         attrs.iter().any(|a| self.interner.resolve(a.name) == name)
     }
 
+    fn imported_opaque_struct(&self, sym: Sym) -> bool {
+        !self.local_structs.contains(&sym)
+            && self
+                .structs
+                .get(&sym)
+                .map(|d| d.is_opaque)
+                .unwrap_or(false)
+    }
+
+    fn opaque_struct_field_error(&mut self, base_sym: Sym, field: Sym, span: Span) -> bool {
+        if self.imported_opaque_struct(base_sym) {
+            self.error(
+                "E0442",
+                format!(
+                    "field '{}' of opaque struct '{}' is private to its defining unit",
+                    self.interner.resolve(field),
+                    self.interner.resolve(base_sym)
+                ),
+                span,
+            );
+            return true;
+        }
+        false
+    }
+
     fn add_effect(&mut self, eff: EffectSet) {
         if let Some(ref key) = self.current_fn {
             let entry = self
@@ -518,6 +545,7 @@ impl<'a> TypeChecker<'a> {
             match decl {
                 Decl::Struct(s) => {
                     self.check_top_name(&mut seen_lower, s.name, false, s.span);
+                    self.local_structs.insert(s.name);
                     if self.has_attr(&s.attrs, "pub") {
                         self.pub_names.insert(s.name);
                     } else {
@@ -562,6 +590,7 @@ impl<'a> TypeChecker<'a> {
                             generic_order,
                             is_send: self.has_attr(&s.attrs, "send"),
                             is_sync: self.has_attr(&s.attrs, "sync"),
+                            is_opaque: self.has_attr(&s.attrs, "opaque"),
                         },
                     );
                 }
@@ -4388,7 +4417,10 @@ impl<'a> TypeChecker<'a> {
             Expr::Member { base, name, span } => {
                 let base_ty = self.check_lhs(base, false, scopes);
                 match base_ty {
-                    Type::StructParam { fields, .. } => {
+                    Type::StructParam { base: st_sym, fields, .. } => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
                             return ft.clone();
                         }
@@ -4399,7 +4431,10 @@ impl<'a> TypeChecker<'a> {
                         );
                         Type::Error
                     }
-                    Type::StructMono { fields, .. } => {
+                    Type::StructMono { base: st_sym, fields, .. } => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
                             return ft.clone();
                         }
@@ -4411,6 +4446,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Error
                     }
                     Type::Struct(st_sym) => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some(def) = self.structs.get(&st_sym) {
                             if let Some((_, ft)) = def.fields.iter().find(|(fn_, _)| fn_ == name) {
                                 return ft.clone();
@@ -5152,7 +5190,10 @@ impl<'a> TypeChecker<'a> {
                     Type::Array { len: _, .. } | Type::ParamArray { .. } if self.interner.resolve(*name) == "len" => {
                         return self.record_expr_ty(*span, Type::I32);
                     }
-                    Type::StructParam { fields, .. } => {
+                    Type::StructParam { base: st_sym, fields, .. } => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
                             return self.record_expr_ty(*span, ft.clone());
                         }
@@ -5163,7 +5204,10 @@ impl<'a> TypeChecker<'a> {
                         );
                         Type::Error
                     }
-                    Type::StructMono { fields, .. } => {
+                    Type::StructMono { base: st_sym, fields, .. } => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some((_, ft)) = fields.iter().find(|(fn_, _)| fn_ == name) {
                             return self.record_expr_ty(*span, ft.clone());
                         }
@@ -5175,6 +5219,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Error
                     }
                     Type::Struct(st_sym) => {
+                        if self.opaque_struct_field_error(st_sym, *name, *span) {
+                            return Type::Error;
+                        }
                         if let Some(def) = self.structs.get(&st_sym) {
                             if let Some((_, ft)) = def.fields.iter().find(|(fn_, _)| fn_ == name) {
                                 return self.record_expr_ty(*span, ft.clone());
@@ -5464,6 +5511,17 @@ impl<'a> TypeChecker<'a> {
         // 1. Struct literal constructor
         if let Expr::Ident { name, .. } = callee {
             if let Some(sdef) = self.structs.get(name).cloned() {
+                if self.imported_opaque_struct(*name) {
+                    self.error(
+                        "E0442",
+                        format!(
+                            "opaque struct '{}' cannot be constructed outside its defining unit",
+                            self.interner.resolve(*name)
+                        ),
+                        span,
+                    );
+                    return self.record_expr_ty(span, Type::Error);
+                }
                 let result_ty = self.resolve_struct_instance(*name, &sdef, generics, span);
                 if result_ty == Type::Error {
                     return self.record_expr_ty(span, Type::Error);

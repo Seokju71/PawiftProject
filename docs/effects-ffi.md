@@ -19,6 +19,7 @@
 | `@effect(none \| alloc \| stringop \| exception \| io)` | `@extern`/`@export` `func` | FFI effect 계약 선언(모르는 이름은 `E0433`). 거짓 주장은 **UB** |
 | `@thread_local` | 최상위 `var` | `@realtime`에서 직접 읽고 쓸 수 있는 단일 스레드 소유 전역임을 표시 |
 | `@shared` | 최상위 `var` | 여러 스레드가 공유하는 전역. 타입이 `Sync`여야 한다(`E0454`). 스칼라는 `@realtime`에서 직접 읽기·쓰기 금지(`E0453`)이며 `&g`를 `atomic_*` 헬퍼에 전달해 접근. `@sync` struct 타입은 내부 동기화를 신뢰해 직접 접근 허용 |
+| `@opaque` | `struct` | 필드 접근과 구조체 리터럴 생성을 정의 유닛으로 제한(`E0442`). 다른 유닛에서는 타입 이름·전달·반환·메서드 호출만 가능. 검증된 도메인 타입의 불변식을 생성자에 가두는 용도 |
 | `@send` | `struct` | 구조체가 `Send` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Send`여야 함). 교차 스레드 전송 안전성에 대한 신뢰 마커이며 거짓 선언은 UB |
 | `@sync` | `struct` | 구조체가 `Sync` 타입 능력을 가진다고 선언(제네릭 타입 인수도 `Sync`여야 함). 내부 동기화로 `@shared` 전역 공유가 가능함을 나타내는 신뢰 마커이며 거짓 선언은 UB |
 | `@pas_effect(none \| alloc \| stringop \| exception \| io)` | `@pas`를 품은 `func`/메서드 | 함수의 `@pas` 블록 effect 계약 선언(모르는 이름은 `E0450`). 함수의 직접 effect에 합집합되어 `@realtime` 호출자가 `E0301`로 검사된다. `@realtime` 함수에 금지 effect를 선언하면 `E0450`. 거짓 주장은 **UB** |
