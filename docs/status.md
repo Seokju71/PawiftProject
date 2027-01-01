@@ -9,7 +9,7 @@
 - **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 168개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
-- **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(HEAD `bb08d79`), 로컬 작업 트리 클린.
+- **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 기준 HEAD `9d55ee5`), 로컬 작업 트리 클린.
 - **CI**: Linux 레그(`ubuntu-22.04`/`ubuntu-24.04`)만 활성. macOS/Windows 레그는 보류로 주석 처리.
 
 > 위 수치는 2026-12-27 `STATUS.md` 스냅샷이며, 그 이후 변경 사항은 git 이력과 최신 테스트 실행 결과를 기준으로 갱신한다. 완료 단계별 상세 이력은 [decisions/history.md](decisions/history.md)에 보관한다.
@@ -29,6 +29,8 @@
 - `lib/fs.sw` 파일 읽기/쓰기(Track B, 상태 코드 반환).
 - `pawift fmt`는 여전히 트레일링 공백 정리 수준(후속 과제).
 
+범용 언어 방향 결정: [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md)(ARC Track B, FPC+IR 후 C 실험, `Result`/교차 유닛 타입 동일성 우선, Track B 한정 문법 완화, CLI/개발도구 타깃). 상세 핸드오프는 해당 문서 말미 참조.
+
 남은 과제 (우선순위 순):
 1. **교차 유닛 모노**: 다른 유닛에 정의된 const-generic struct의 메서드 호출, 교차 유닛 모노 생성자 프로토타입, 교차 유닛 `Result`/제네릭 반환 타입의 타입 동일성(현재 각 유닛이 별도 `TRes_*`를 방출).
 2. **const-generic struct 확장**: 메서드 레벨 제네릭(`func m<T>(...)`), interface 구현/`dyn` 적합성, 타입 파라미터 struct(`Box<T>`) — 현재 모두 `E0452`.
@@ -41,11 +43,11 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 158개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 168개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 
-재개 직후 확인할 것: GitHub Actions에서 최신 커밋(`bb08d79` 이후)의 CI 결과(queued였음) — macos-13 레그가 통과했는지가 macOS Intel 실검증의 첫 판정이다.
+재개 직후 확인할 것: GitHub Actions의 Linux 레그 결과. macOS/Windows 실검증은 보류 상태이며 Phase 3에서 재개한다([decisions/0005](decisions/0005-general-purpose-direction.md)).
 
 - FPC 3.2.2 재검증이 필요하면 Debian 패키지(`fp-compiler/fp-units-*-3.2.2`)를 추출해 `-n` + `-Fu` 경로 shim을 만들 수 있다(이전 작업본은 `/tmp/opencode/fpc322/bin/fpc` — 새 세션/기계에서는 없을 수 있음). 핵심은 `gcc -print-file-name=crtbegin.o` 경로를 `-Fl`로 넣는 것이다.
 - 작업 원칙(수직 절단 순서, 골든 테스트, `fpc -Sew` 실측 선행)은 [AGENTS.md](../AGENTS.md) §5를 따른다. 단계별 질의응답으로 범위를 정하고 진행하는 방식이 지금까지의 관행이다.

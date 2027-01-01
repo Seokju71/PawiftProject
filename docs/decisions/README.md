@@ -12,6 +12,7 @@
 | [0002-64b-copy-threshold.md](0002-64b-copy-threshold.md) | 64B 암묵 복사 임계값 결정 기록 | 배경 기록 / 현재 규범은 `memory-model.md` |
 | [0003-l13-grammar-diet.md](0003-l13-grammar-diet.md) | L13 Grammar Diet로 제거된 문법 목록 | 폐기안 목록 / 현재 규범은 `syntax.md` |
 | [0004-legacy-c-abi-syntax.md](0004-legacy-c-abi-syntax.md) | 구 MANUAL의 C ABI 문법 | 폐기안(구 문법) / 현재 규범은 `effects-ffi.md` |
+| [0005-general-purpose-direction.md](0005-general-purpose-direction.md) | 범용 언어 방향 결정(ARC, FPC+IR, Result/교차 유닛 우선)과 핸드오프 | 결정 기록 / 세부 규범은 후속 문서 |
 | [history.md](history.md) | 완료 단계 이력과 과거 상태 스냅샷 | 이력 기록 |
 
 ## 작성 규칙
