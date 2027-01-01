@@ -43,3 +43,11 @@ make install        # 릴리스 빌드 후 ~/.pawift 설치 (PREFIX=<dir> 가능
 - 기능 추가·수정은 수직 절단 순서(`Slice 0 → 1 → 2 → 3 → Multiunit → L1~L13`)와 골든 테스트(L1~L5)로 검증한다.
 - 구현·수정 시 [docs/index.md](docs/index.md)를 먼저 확인하고, 현재 상태·재개 정보는 [docs/status.md](docs/status.md)를 본다.
 - 폐기된 안·과거 논의·변경 이유는 현재 스펙 문서에 섞지 않고 [docs/decisions/](docs/decisions/README.md)에 격리한다.
+
+## 6.탐색 규칙
+- 파일을 통째로 읽지 않는다. grep으로 심볼 위치를 찾고 해당 범위만 읽는다.
+- 한 작업에서 여는 파일은 최대 5개. 넘으면 먼저 이유를 보고한다.
+- generated/, testdata/, fixtures/, 스냅샷 파일은 명시 요청 없이는 열지 않는다.
+- 테스트 실행 출력은 실패한 항목만 요약해서 보고한다. 전체 로그를 붙이지 않는다.
+- 구조 파악이 필요하면 [docs/index.md] 를 먼저 읽는다.
+
