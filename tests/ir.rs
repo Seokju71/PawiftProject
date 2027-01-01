@@ -182,3 +182,124 @@ func main() -> i32 { return 0; }
     assert!(!linked[1].local_type_aliases.contains("TA4f32"));
     assert!(linked[1].alias_uses.iter().any(|u| u == "a"));
 }
+
+
+#[test]
+fn ir_local_array_consts_in_methods_monos_and_unique_names() {
+    let (interner, unit) = lower_src(
+        r#"
+struct M {
+  v: i32;
+  @cold
+  mutating func f() -> i32 {
+    var digits: [u8; 3] = [0, 0, 0];
+    return 0;
+  }
+}
+func f() -> i32 {
+  var a: [i32; 2] = [1, 2];
+  return a[0];
+}
+func g() -> i32 {
+  var a: [i32; 2] = [3, 4];
+  return a[0];
+}
+@cold
+func gen<T: Numeric>() -> i32 {
+  var vals: [i32; 3] = [0, 0, 0];
+  return vals[0];
+}
+struct Box<T> {
+  value: T;
+  @cold
+  mutating func sum() -> i32 {
+    var arr: [i32; 2] = [5, 6];
+    return arr[0];
+  }
+}
+func main() -> i32 {
+  let x: i32 = gen::<i32>();
+  var b: Box<i32> = Box<i32>(value: 1);
+  let y: i32 = b.sum();
+  return x + y;
+}
+"#,
+    );
+    let names: Vec<String> = unit
+        .const_extras
+        .iter()
+        .filter_map(|e| match e {
+            ConstExtra::LocalArray { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        names.contains(&"_c_digits_0".to_string()),
+        "missing method const: {:?}",
+        names
+    );
+    assert!(
+        names.contains(&"_c_a_0".to_string()) && names.contains(&"_c_a_1".to_string()),
+        "expected unique names for repeated local var names: {:?}",
+        names
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("_c_vals_")),
+        "missing generic free function const: {:?}",
+        names
+    );
+    assert!(
+        names.iter().any(|n| n.starts_with("_c_arr_")),
+        "missing generic method const: {:?}",
+        names
+    );
+    // Every emitted (non-template) local array literal initializer must
+    // carry a local_const meta, including monomorphized bodies.
+    let count_consts = |body: &pawift::ir::Block| -> usize {
+        body.stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Var { init: Some(init), .. }
+                | Stmt::Let { init: Some(init), .. } => Some(init),
+                _ => None,
+            })
+            .filter(|init| matches!(init, Expr::ArrayLit { .. }))
+            .map(|init| {
+                assert!(init.meta().local_const.is_some());
+                1
+            })
+            .sum()
+    };
+    let mut checked = 0usize;
+    for decl in &unit.decls {
+        if let Decl::Struct(s) = decl {
+            if !s.generics.is_empty() {
+                continue;
+            }
+            for m in &s.methods {
+                if let Some(body) = &m.body {
+                    checked += count_consts(body);
+                }
+            }
+        }
+        if let Decl::Func(f) = decl {
+            if f.generics.is_empty() {
+                if let Some(body) = &f.body {
+                    checked += count_consts(body);
+                }
+            }
+        }
+    }
+    for inst in &unit.mono_instances {
+        if let Some(body) = &inst.body {
+            checked += count_consts(body);
+        }
+    }
+    for inst in &unit.mono_method_instances {
+        if let Some(body) = &inst.body {
+            checked += count_consts(body);
+        }
+    }
+    assert_eq!(checked, 5, "expected checked local array literals");
+    let _ = interner;
+}

@@ -287,3 +287,52 @@ func main() -> i32 {
 "#;
     assert_eq!(run_pawift_src("cg_mixed", src), Some(0));
 }
+
+
+#[test]
+fn local_array_literals_in_methods_and_generics_e2e() {
+    let src = r#"
+struct M {
+  v: i32;
+  @cold
+  mutating func f() -> i32 {
+    var digits: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    digits[0] = 65;
+    if digits[0] == 65 && digits[9] == 0 { return 1; }
+    return 0;
+  }
+}
+func f() -> i32 {
+  var a: [i32; 2] = [1, 2];
+  return a[0] + a[1];
+}
+func g() -> i32 {
+  var a: [i32; 2] = [3, 4];
+  return a[0] + a[1];
+}
+@cold
+func gen<T: Numeric>() -> i32 {
+  var vals: [i32; 3] = [0, 0, 0];
+  vals[1] = 8;
+  return vals[0] + vals[1] + vals[2];
+}
+struct Box<T> {
+  value: T;
+  @cold
+  mutating func sum() -> i32 {
+    var arr: [i32; 2] = [5, 6];
+    return arr[0] + arr[1];
+  }
+}
+func main() -> i32 {
+  var m: M = M(v: 0);
+  if m.f() != 1 { return 1; }
+  if f() != 3 || g() != 7 { return 2; }
+  if gen::<i32>() != 8 || gen::<f32>() != 8 { return 3; }
+  var b: Box<i32> = Box<i32>(value: 1);
+  if b.sum() != 11 { return 4; }
+  return 0;
+}
+"#;
+    assert_eq!(run_pawift_src("local_arr_lit_e2e", src), Some(0));
+}

@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 194개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 196개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 갱신), 로컬 작업 트리 클린.
@@ -35,6 +35,7 @@
 - 표준 라이브러리 제네릭 컬렉션: `lib/vec.sw`(`Vec<T>`, `vec_new<T>`)와 `lib/map.sw`(`Map<K, V>`, `map_new<K, V>`) 추가. 교차 유닛 제네릭 자유 함수 모노모픽화(`FuncMonoKey` 시드, `ImportedFunc` 제네릭 메타·인스턴스별 effect 전파)와 제네릭 함수/메서드 본문의 함수별 메타데이터(표현식 타입·호출 대상·지역 변수 타입·dyn 캐스트) 분리로 같은 템플릿의 다중 타입 인스턴스(`Vec<i32>`/`Vec<String>`, `Map<i32, String>`/`Map<String, i32>`)가 교차 유닛에서도 올바르게 방출된다. `tests/collections.rs`(3개), `tests/multiunit.rs`(17개) 검증 확대.
 - 동시성 심화: 정적 `Send`/`Sync` 타입 능력과 제네릭 제약(`<T: Send>`/`<T: Sync>`, 위반 `E0419`), struct 마커 `@send`/`@sync`, `@shared` 전역의 `Sync` 강제(`E0454`) 및 `@sync` struct의 `@realtime` 공유 접근 허용을 구현. `lib/sync.sw`에 1024슬롯 bounded lock-free MPSC `MpscRingBufferF32`(Vyukov sequence 알고리즘, 단일 소비자 claim, `@send @sync`, init/push/pop/available 래퍼)를 추가하고 SPSC `RingBufferF32`도 마커 부여. 단일 스레드 wrap·4생산자/1소비자 멀티스레드 E2E, Send/Sync 제약·교차 유닛 마커·`@shared` `E0454` 테스트 추가(`tests/concurrency.rs` 9개, `tests/multiunit.rs` 18개).
 - 표준 라이브러리 확장: `lib/str.sw`에 `StringBuilder`(`sb_new`/`sb_from`, `push_byte`/`push_bytes`/`push_str`/`push_i32`, `len`/`is_empty`/`clear`, `build`) 추가, `lib/test.sw`에 fail-fast 테스트 단언 모듈(`assert_true`/`assert_false`/`assert_eq_bool`/`assert_eq_i32`/`assert_ne_i32`/`assert_eq_f32`/`assert_near_f32`/`assert_eq_str`/`fail`) 추가. 둘 다 `@cold`이며 `@realtime` 호출은 `E0301`. `tests/stdlib.rs`(3개) 검증 추가.
+- 로컬 고정 배열 리터럴 승격 수정: 구조체/확장 메서드, 제네릭 함수, 제네릭 구조체 메서드, 함수 리터럴 본문에도 `_c_*` 상수 승격을 적용하고 이름을 함수별로 고유화(`_c_a_0`, `_c_a_1`)해 메서드 내 `[0, ...]` 리터럴이 `0`으로 방출되던 문제와 동명 로컬 충돌을 해결. `tests/ir.rs`(5개), `tests/stage7.rs`(13개) 검증 확대.
 - `pawift fmt`는 여전히 트레일링 공백 정리 수준(후속 과제).
 
 범용 언어 방향 결정: [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md)(ARC Track B, FPC+IR 후 C 실험, `Result`/교차 유닛 타입 동일성 우선, Track B 한정 문법 완화, CLI/개발도구 타깃). Phase 0 결과와 Phase 1a 범위는 [decisions/0006-typed-ir-scope.md](decisions/0006-typed-ir-scope.md) 참조.
@@ -49,7 +50,7 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 194개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 196개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 
@@ -75,5 +76,5 @@ cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 | `lib/test.sw` | `@cold` fail-fast 테스트 단언(`assert_*`, `fail`) |
 | `lib/fs.sw` | Track B 파일 읽기/쓰기(`read_text`/`write_text`, 상태 코드) |
 | `lib/vec.sw` / `lib/map.sw` | Track B 제네릭 컬렉션 `Vec<T>` / 선형 스캔 `Map<K, V>` |
-| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (12), `tests/ir.rs` (4), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3) | 단계별 신규 테스트 |
+| `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3) | 단계별 신규 테스트 |
 | `.github/workflows/ci.yml` | Linux FPC 버전 매트릭스 CI(macOS/Windows 보류) |

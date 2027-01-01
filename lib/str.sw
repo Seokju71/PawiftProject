@@ -236,13 +236,13 @@ struct StringBuilder {
       }
       n = -n;
     }
-    var digits: [u8];
+    var digits: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let base: i32 = 10;
     var count: i32 = 0;
     while n > 0 {
       let q: i32 = idiv(n, base);
       let d: i32 = n - q * base;
-      digits.push((48 + d) as u8);
+      digits[count] = (48 + d) as u8;
       count = count + 1;
       n = q;
     }

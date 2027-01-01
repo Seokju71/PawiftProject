@@ -6,12 +6,13 @@ use crate::ast;
 use crate::ir::*;
 use crate::span::{Interner, Span, Sym};
 use crate::ty::{mangle_pascal_ident, Type};
-use crate::typecheck::{CheckedProgram, FnKey, MonoMethodKey};
+use crate::typecheck::{CheckedProgram, FnKey, FuncId, MonoMethodKey};
 
 struct StaticExtras {
     byte_consts: HashMap<(u32, u32), (String, usize)>,
-    local_consts: HashMap<(u32, u32), String>,
+    local_consts: HashMap<(FnKey, (u32, u32)), String>,
     pending: Vec<PendingExtra>,
+    used_local_names: HashSet<String>,
 }
 
 enum PendingExtra {
@@ -167,16 +168,25 @@ fn collect_local_array_consts(
                 ..
             } => {
                 if matches!(init_e, ast::Expr::ArrayLit { .. }) {
-                    if let Some(ty) = checked.local_types.get(&(fn_key.clone(), *name)) {
-                        let vname = mangle_pascal_ident(interner.resolve(*name));
-                        let cname = format!("_c_{vname}_0");
-                        out.pending.push(PendingExtra::LocalArray {
-                            name: cname.clone(),
-                            ty: ty.clone(),
-                            expr: init_e.clone(),
-                        });
-                        let sp = init_e.span();
-                        out.local_consts.insert((sp.lo, sp.hi), cname);
+                    let sp = init_e.span();
+                    let ckey = (fn_key.clone(), (sp.lo, sp.hi));
+                    if !out.local_consts.contains_key(&ckey) {
+                        if let Some(ty) = checked.local_types.get(&(fn_key.clone(), *name)) {
+                            let vname = mangle_pascal_ident(interner.resolve(*name));
+                            let mut idx: usize = 0;
+                            let mut cname = format!("_c_{vname}_{idx}");
+                            while out.used_local_names.contains(&cname) {
+                                idx += 1;
+                                cname = format!("_c_{vname}_{idx}");
+                            }
+                            out.used_local_names.insert(cname.clone());
+                            out.pending.push(PendingExtra::LocalArray {
+                                name: cname.clone(),
+                                ty: ty.clone(),
+                                expr: init_e.clone(),
+                            });
+                            out.local_consts.insert(ckey, cname);
+                        }
                     }
                 }
             }
@@ -212,7 +222,35 @@ fn collect_static_extras(
         byte_consts: HashMap::new(),
         local_consts: HashMap::new(),
         pending: Vec::new(),
+        used_local_names: HashSet::new(),
     };
+    let free_bodies: HashMap<FuncId, &ast::Block> = program
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(decl_idx, decl)| match decl {
+            ast::Decl::Func(f) => {
+                let body = f.body.as_ref()?;
+                let fid = *checked.func_decl_indices.get(&decl_idx)?;
+                Some((fid, body))
+            }
+            _ => None,
+        })
+        .collect();
+    let method_bodies: HashMap<(Sym, Sym), &ast::Block> = program
+        .decls
+        .iter()
+        .filter_map(|decl| match decl {
+            ast::Decl::Struct(s) => Some(s),
+            _ => None,
+        })
+        .flat_map(|s| {
+            s.methods.iter().filter_map(move |m| {
+                let body = m.func.body.as_ref()?;
+                Some(((s.name, m.func.name), body))
+            })
+        })
+        .collect();
     for (decl_idx, decl) in program.decls.iter().enumerate() {
         match decl {
             ast::Decl::Func(f) => {
@@ -232,21 +270,80 @@ fn collect_static_extras(
                 }
             }
             ast::Decl::Struct(s) => {
+                let is_generic_struct = !s.generics.is_empty();
                 for m in &s.methods {
                     if let Some(body) = &m.func.body {
                         collect_byte_strs_block(body, interner, &mut out);
+                        if !is_generic_struct && m.func.generics.is_empty() {
+                            collect_local_array_consts(
+                                body,
+                                &FnKey::Method(s.name, m.func.name),
+                                checked,
+                                interner,
+                                &mut out,
+                            );
+                        }
                     }
                 }
             }
             ast::Decl::Extension(ext) => {
+                let target_ty = match &ext.target {
+                    ast::TypeExpr::Named { path, .. } if path.len() == 1 => {
+                        Some(Type::Struct(path[0]))
+                    }
+                    _ => None,
+                };
                 for m in &ext.methods {
                     if let Some(body) = &m.func.body {
                         collect_byte_strs_block(body, interner, &mut out);
+                        if m.func.generics.is_empty() {
+                            if let Some(tt) = target_ty.clone() {
+                                collect_local_array_consts(
+                                    body,
+                                    &FnKey::ExtMethod(tt, m.func.name),
+                                    checked,
+                                    interner,
+                                    &mut out,
+                                );
+                            }
+                        }
                     }
                 }
             }
             _ => {}
         }
+    }
+    for inst in &checked.mono_instances {
+        if let Some(body) = free_bodies.get(&inst.func_id) {
+            collect_local_array_consts(
+                body,
+                &FnKey::Mono(inst.func_id, inst.type_args.clone()),
+                checked,
+                interner,
+                &mut out,
+            );
+        }
+    }
+    for inst in &checked.mono_method_instances {
+        if let Some(body) = method_bodies.get(&(inst.base, inst.method)) {
+            let key = FnKey::MonoMethod(MonoMethodKey {
+                base: inst.base,
+                method: inst.method,
+                type_args: inst.type_args.clone(),
+                const_args: inst.const_args.clone(),
+                method_args: inst.method_args.clone(),
+            });
+            collect_local_array_consts(body, &key, checked, interner, &mut out);
+        }
+    }
+    for fl in &checked.fn_lits {
+        collect_local_array_consts(
+            &fl.body,
+            &FnKey::FnLit(fl.id),
+            checked,
+            interner,
+            &mut out,
+        );
     }
     out
 }
@@ -854,7 +951,7 @@ pub fn link_project(mut units: Vec<Unit>) -> Vec<Unit> {
 struct Lowerer<'a> {
     checked: &'a CheckedProgram,
     byte_consts: &'a HashMap<(u32, u32), (String, usize)>,
-    local_consts: &'a HashMap<(u32, u32), String>,
+    local_consts: &'a HashMap<(FnKey, (u32, u32)), String>,
     lit_ids_by_name: HashMap<String, usize>,
 }
 
@@ -980,7 +1077,7 @@ impl<'a> Lowerer<'a> {
             ty,
             implicit_wrap: self.meta_implicit_wrap(key, fn_key),
             dyn_cast: self.meta_dyn_cast(key, fn_key),
-            local_const: self.local_consts.get(&key).cloned(),
+            local_const: fn_key.and_then(|k| self.local_consts.get(&(k.clone(), key)).cloned()),
             call_target: self.meta_call_target(key, fn_key),
             is_rt_call: self.is_rt_call(expr, fn_key),
             byte_const: if matches!(expr, ast::Expr::ByteStr { .. }) {
