@@ -19,11 +19,14 @@ fn fs_read_write_text_e2e() {
 module main;
 import fs;
 func main() -> i32 {{
-  if write_text("{}", "hello fs\n") != fs.IO_OK {{ return 2; }}
-  var text: String = "";
-  if read_text("{}", &text) != fs.IO_OK {{ return 3; }}
-  if text == "hello fs\n" {{ return 0; }}
-  return 4;
+  match write_text("{}", "hello fs\n") {{
+    ok(let done) => {{ if !done {{ return 2; }} }}
+    err(let e) => {{ return 3; }}
+  }}
+  match read_text("{}") {{
+    ok(let text) => {{ if text == "hello fs\n" {{ return 0; }} return 4; }}
+    err(let e) => {{ return 5; }}
+  }}
 }}
 "#,
             data.display(),
@@ -59,10 +62,15 @@ fn fs_read_missing_file_returns_error_code() {
 module main;
 import fs;
 func main() -> i32 {{
-  var text: String = "";
-  let code: i32 = read_text("{}", &text);
-  if code == fs.IO_OPEN_FAILED {{ return 0; }}
-  return 1;
+  match read_text("{}") {{
+    ok(let text) => {{ return 1; }}
+    err(let e) => {{
+      match e {{
+        IoError.open_failed => {{ return 0; }}
+        _ => {{ return 2; }}
+      }}
+    }}
+  }}
 }}
 "#,
             missing.display()

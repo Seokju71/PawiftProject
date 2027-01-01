@@ -32,12 +32,14 @@ function fabsf(x: Single): Single; cdecl; external 'm' name 'fabsf';
 
 function TOpt_f32_some(v: Single): TOpt_f32; inline;
 begin
+  Result := Default(TOpt_f32);
   Result.present := True;
   Result.value := v;
 end;
 
 function TOpt_f32_none: TOpt_f32; inline;
 begin
+  Result := Default(TOpt_f32);
   Result.present := False;
 end;
 

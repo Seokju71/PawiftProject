@@ -46,7 +46,7 @@
 - **`import rand;`** (`@realtime`): xorshift64* `RngState` (`rng_seed`, `next_u64`, `next_f32`, `range_i32`).
 - **`import time;`**: `monotonic_ms()`, `monotonic_us()` (`@realtime`), `sleep_ms(ms)` (`@cold`) via `@pas_uses`.
 - **`import fixed_map;`**: 64슬롯 `FixedMapI32F32` (`fixed_map_init`, `@cold` `set`/`freeze`, `@realtime` O(1) `get_or`/`has`).
-- **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path, &out) -> i32`, `write_text(path, text) -> i32`. 반환값은 `fs.IO_OK`/`fs.IO_OPEN_FAILED`/`fs.IO_READ_FAILED`/`fs.IO_WRITE_FAILED` 상태 코드다(유닛 한정 상수 `fs.IO_*`로 접근).
+- **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`. `IoError`는 `open_failed`/`read_failed`/`write_failed` 열거형이다.
 
 ## 3. 수학·동시성 관련 참고
 

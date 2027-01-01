@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 168개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 169개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 기준 HEAD `9d55ee5`), 로컬 작업 트리 클린.
@@ -27,12 +27,13 @@
 - 전역 소유권 모델: `@thread_local`/`@shared` 속성과 `E0453` 검사(직접 접근 금지, `@shared`는 `&g`로 원자 헬퍼에 전달).
 - 릴리스 `--guard` 플래그.
 - `lib/fs.sw` 파일 읽기/쓰기(Track B, 상태 코드 반환).
+- `Result` 비변형 레코드 전환으로 관리형 payload(`Result<String, E>`) 지원, 다중 유닛 구조적 타입 별칭 전역 소유자 규칙으로 교차 유닛 타입 동일성 확보(`lib/fs.sw`는 `Result<String, IoError>` API).
 - `pawift fmt`는 여전히 트레일링 공백 정리 수준(후속 과제).
 
 범용 언어 방향 결정: [decisions/0005-general-purpose-direction.md](decisions/0005-general-purpose-direction.md)(ARC Track B, FPC+IR 후 C 실험, `Result`/교차 유닛 타입 동일성 우선, Track B 한정 문법 완화, CLI/개발도구 타깃). 상세 핸드오프는 해당 문서 말미 참조.
 
 남은 과제 (우선순위 순):
-1. **교차 유닛 모노**: 다른 유닛에 정의된 const-generic struct의 메서드 호출, 교차 유닛 모노 생성자 프로토타입, 교차 유닛 `Result`/제네릭 반환 타입의 타입 동일성(현재 각 유닛이 별도 `TRes_*`를 방출).
+1. **교차 유닛 모노**: 다른 유닛에 정의된 const-generic struct의 메서드 호출, 교차 유닛 모노 생성자 프로토타입(구조적 타입 별칭 동일성은 해결됨).
 2. **const-generic struct 확장**: 메서드 레벨 제네릭(`func m<T>(...)`), interface 구현/`dyn` 적합성, 타입 파라미터 struct(`Box<T>`) — 현재 모두 `E0452`.
 3. **동시성 심화**: 전역 공유의 완전한 `Send`/`Sync` 개념, 링버퍼 MPSC.
 4. **표준 라이브러리 확장**: 컬렉션/문자열 빌더/테스트 assert 모듈. `fs`는 현재 `String` 반환 대신 out-파라미터+상태 코드를 쓴다(FPC variant record에 관리형 타입 제약).
@@ -43,7 +44,7 @@
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 168개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 169개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 

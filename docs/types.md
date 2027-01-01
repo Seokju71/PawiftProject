@@ -207,8 +207,10 @@ let v: f32 = safeDiv(10.0f32, 2.0f32) ?? 0.0f32;
 
 ### 6.2 `Result<T, E>`
 
-- 명시적 생성 `ok(v)` / `err(e)`, 제로 오버헤드 variant record(`@realtime` 안전), 빠짐없는 `match`(`ok(let v)` / `err(let e)`, 누락 시 `E0409`).
+- 명시적 생성 `ok(v)` / `err(e)`, 빠짐없는 `match`(`ok(let v)` / `err(let e)`, 누락 시 `E0409`).
+- 표현은 FPC **비변형(non-variant) 레코드**(`IsOk` 태그 + `Ok_`/`Err_` 필드)다. 두 페이로드 필드가 항상 존재하므로 `Result<String, E>`나 `Result<[f32], E>`처럼 관리형(heap-managed) payload도 허용되며, 비활성 필드는 `Default(T)`로 초기화된다. 변형 레코드에 관리형 타입을 넣을 수 없는 FPC 제약을 피하기 위한 트레이드오프로, 크기는 두 페이로드 크기의 합에 가깝다.
 - `let` 페이로드 바인딩은 0-복사 필드 참조 치환을 사용한다. 수명·변이 제약은 [memory-model.md](memory-model.md)를 참조한다.
+- `Result`/`Optional`/`Span` 등 구조적 타입 별칭은 다중 유닛 빌드에서 전역으로 하나만 선언된다(먼저 필요로 한 유닛이 소유, 소비 유닛은 그 타입을 재사용하고 FPC `uses`에 소유 유닛을 추가). 유닛 간 `Result` 타입은 동일 타입으로 호환된다.
 
 ```swift
 @realtime

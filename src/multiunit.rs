@@ -228,6 +228,11 @@ where
     let mut imported_map: HashMap<String, ImportedUnit> = HashMap::new();
     let mut global_pub_mangled: HashMap<String, String> = HashMap::new(); // lower(mangled) -> unit_name
     let mut emitted_units: Vec<(String, String)> = Vec::new();
+    // Structural type aliases (Result/Optional/Span/...) must have a single
+    // FPC declaration across units, otherwise identical source types become
+    // distinct Pascal types. The first unit that needs an alias owns it;
+    // later units reference the owner's declaration and add it to `uses`.
+    let mut alias_provider: HashMap<String, String> = HashMap::new();
 
     for uname in &topo_order {
         let pu = &parsed[uname];
@@ -379,9 +384,27 @@ where
         imported_map.insert(uname.clone(), iu);
 
         if emit_code && !diags.iter().any(|(_, d)| d.severity == Severity::Error) {
+            let own_aliases = emit::type_alias_names(&pu.program, &checked, &interner);
+            let mut skip_type_aliases: HashSet<String> = HashSet::new();
+            let mut extra_uses: Vec<String> = Vec::new();
+            for alias in &own_aliases {
+                if let Some(provider) = alias_provider.get(alias) {
+                    skip_type_aliases.insert(alias.clone());
+                    if provider != uname && !pu.imports.contains(provider) && !extra_uses.contains(provider) {
+                        extra_uses.push(provider.clone());
+                    }
+                }
+            }
+            for alias in &own_aliases {
+                if !skip_type_aliases.contains(alias) {
+                    alias_provider.insert(alias.clone(), uname.clone());
+                }
+            }
             let opts = EmitOptions {
                 imports: pu.imports.clone(),
                 use_visibility: true,
+                skip_type_aliases,
+                extra_uses,
             };
             let pas = emit::emit_with_options(&pu.name, &pu.program, &checked, &interner, &opts);
             emitted_units.push((pu.name.clone(), pas));

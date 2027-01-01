@@ -12,6 +12,13 @@ use crate::typecheck::{CallTarget, CheckedProgram, FnKey, FuncId, MonoInstance, 
 pub struct EmitOptions {
     pub imports: Vec<String>,
     pub use_visibility: bool,
+    /// Type aliases already declared by an imported unit (or the runtime).
+    /// The emitter references them instead of re-declaring a distinct type.
+    pub skip_type_aliases: HashSet<String>,
+    /// Transitive provider units needed in the FPC `uses` clause so imported
+    /// type aliases resolve (for example a unit re-exposing a Result type
+    /// originally declared by an ancestor unit).
+    pub extra_uses: Vec<String>,
 }
 
 pub fn emit(
@@ -48,6 +55,77 @@ pub fn emit_with_options(
         const_ints: HashMap::new(),
     };
     e.emit_program(program)
+}
+
+/// Collect the names of all structural type aliases the emitter would declare
+/// for this unit (excluding aliases shared from `runtime/s2p_rt.pas`).
+pub fn type_alias_names(
+    program: &Program,
+    checked: &CheckedProgram,
+    interner: &Interner,
+) -> HashSet<String> {
+    let opts = EmitOptions::default();
+    let mut e = Emitter {
+        unit_name: "",
+        checked,
+        interner,
+        opts: &opts,
+        array_types: BTreeMap::new(),
+        opt_types: BTreeMap::new(),
+        ptr_types: BTreeMap::new(),
+        span_types: BTreeMap::new(),
+        dyn_arr_types: BTreeMap::new(),
+        res_types: BTreeMap::new(),
+        fn_ptr_types: BTreeMap::new(),
+        minmax_types: BTreeMap::new(),
+        local_array_consts: HashMap::new(),
+        byte_str_consts: HashMap::new(),
+        const_ints: HashMap::new(),
+    };
+    e.collect_all_types(program);
+    let mut out = HashSet::new();
+    for k in e.array_types.keys() {
+        out.insert(k.clone());
+    }
+    for k in e.opt_types.keys() {
+        out.insert(k.clone());
+    }
+    for k in e.ptr_types.keys() {
+        if !is_rt_shared_type(k) {
+            out.insert(k.clone());
+        }
+    }
+    for k in e.span_types.keys() {
+        if !is_rt_shared_type(k) {
+            out.insert(k.clone());
+        }
+    }
+    for k in e.dyn_arr_types.keys() {
+        if !is_rt_shared_type(k) {
+            out.insert(k.clone());
+        }
+    }
+    for k in e.res_types.keys() {
+        out.insert(k.clone());
+    }
+    for k in e.fn_ptr_types.keys() {
+        out.insert(k.clone());
+    }
+    out
+}
+
+pub(crate) fn is_rt_shared_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Pi8" | "Pi16" | "Pi32" | "Pi64" | "Pu8" | "Pu16" | "Pu32" | "Pu64"
+        | "Pf32" | "Pf64" | "Pbool" | "PString"
+        | "TSpan_i8" | "TSpan_i16" | "TSpan_i32" | "TSpan_i64"
+        | "TSpan_u8" | "TSpan_u16" | "TSpan_u32" | "TSpan_u64"
+        | "TSpan_f32" | "TSpan_f64" | "TSpan_bool"
+        | "TDynArr_i8" | "TDynArr_i16" | "TDynArr_i32" | "TDynArr_i64"
+        | "TDynArr_u8" | "TDynArr_u16" | "TDynArr_u32" | "TDynArr_u64"
+        | "TDynArr_f32" | "TDynArr_f64" | "TDynArr_bool" | "TDynArr_String"
+    )
 }
 
 struct Emitter<'a> {
@@ -120,6 +198,11 @@ impl<'a> Emitter<'a> {
             }
             _ => {}
         }
+    }
+
+    fn type_skipped(&self, alias: &str) -> bool {
+        self.opts.skip_type_aliases.contains(alias)
+            || is_rt_shared_type(alias)
     }
 
     fn collect_local_array_consts(
@@ -292,7 +375,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_program(&mut self, program: &Program) -> String {
+    fn collect_all_types(&mut self, _program: &Program) {
         for ty in self.checked.global_types.values() {
             self.collect_array_type(ty);
         }
@@ -356,6 +439,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+
+    }
+
+    fn emit_program(&mut self, program: &Program) -> String {
+        self.collect_all_types(program);
 
         let has_main = program
             .decls
@@ -422,6 +510,11 @@ impl<'a> Emitter<'a> {
                 deps.push(imp.clone());
             }
         }
+        for imp in &self.opts.extra_uses {
+            if !deps.contains(imp) {
+                deps.push(imp.clone());
+            }
+        }
         if deps.is_empty() {
             let _ = writeln!(out, "uses {pas_uses_prefix}s2p_rt;\n");
         } else {
@@ -432,29 +525,16 @@ impl<'a> Emitter<'a> {
             has_main || !self.opts.use_visibility || self.checked.pub_names.contains(&sym)
         };
 
-        let is_rt_shared_type = |name: &str| -> bool {
-            matches!(
-                name,
-                "Pi8" | "Pi16" | "Pi32" | "Pi64" | "Pu8" | "Pu16" | "Pu32" | "Pu64"
-                | "Pf32" | "Pf64" | "Pbool" | "PString"
-                | "TSpan_i8" | "TSpan_i16" | "TSpan_i32" | "TSpan_i64"
-                | "TSpan_u8" | "TSpan_u16" | "TSpan_u32" | "TSpan_u64"
-                | "TSpan_f32" | "TSpan_f64" | "TSpan_bool"
-                | "TDynArr_i8" | "TDynArr_i16" | "TDynArr_i32" | "TDynArr_i64"
-                | "TDynArr_u8" | "TDynArr_u16" | "TDynArr_u32" | "TDynArr_u64"
-                | "TDynArr_f32" | "TDynArr_f64" | "TDynArr_bool" | "TDynArr_String"
-            )
-        };
 
         // Type section (public types if unit, all types if program)
         let has_type_decls = !self.checked.struct_monos.is_empty()
-            || !self.array_types.is_empty()
-            || !self.opt_types.is_empty()
-            || self.ptr_types.keys().any(|k| !is_rt_shared_type(k))
-            || self.span_types.keys().any(|k| !is_rt_shared_type(k))
-            || self.dyn_arr_types.keys().any(|k| !is_rt_shared_type(k))
-            || !self.res_types.is_empty()
-            || !self.fn_ptr_types.is_empty()
+            || self.array_types.keys().any(|k| !self.type_skipped(k))
+            || self.opt_types.keys().any(|k| !self.type_skipped(k))
+            || self.ptr_types.keys().any(|k| !self.type_skipped(k))
+            || self.span_types.keys().any(|k| !self.type_skipped(k))
+            || self.dyn_arr_types.keys().any(|k| !self.type_skipped(k))
+            || self.res_types.keys().any(|k| !self.type_skipped(k))
+            || self.fn_ptr_types.keys().any(|k| !self.type_skipped(k))
             || program.decls.iter().any(|d| match d {
                 Decl::Struct(s) => is_visible_in_iface(s.name),
                 Decl::Enum(e) => is_visible_in_iface(e.name),
@@ -464,14 +544,17 @@ impl<'a> Emitter<'a> {
         if has_type_decls {
             out.push_str("type\n");
             let mut first_block = true;
-            if !self.array_types.is_empty() {
+            if self.array_types.keys().any(|k| !self.type_skipped(k)) {
                 for (alias, (len, elem_pas)) in &self.array_types {
+                    if self.type_skipped(alias) {
+                        continue;
+                    }
                     let _ = writeln!(out, "  {alias} = array[0..{}] of {elem_pas};", len - 1);
                 }
                 first_block = false;
             }
             for (ptr_alias, elem_ty) in &self.ptr_types {
-                if is_rt_shared_type(ptr_alias) {
+                if self.type_skipped(ptr_alias) {
                     continue;
                 }
                 if !first_block {
@@ -481,7 +564,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(out, "  {ptr_alias} = ^{};", elem_ty.pascal_type(self.interner));
             }
             for (span_alias, elem_ty) in &self.span_types {
-                if is_rt_shared_type(span_alias) {
+                if self.type_skipped(span_alias) {
                     continue;
                 }
                 if !first_block {
@@ -495,7 +578,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(out, "    end;");
             }
             for (da_alias, elem_ty) in &self.dyn_arr_types {
-                if is_rt_shared_type(da_alias) {
+                if self.type_skipped(da_alias) {
                     continue;
                 }
                 if !first_block {
@@ -505,6 +588,9 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(out, "  {da_alias} = array of {};", elem_ty.pascal_type(self.interner));
             }
             for (fn_alias, (params, ret)) in &self.fn_ptr_types {
+                if self.type_skipped(fn_alias) {
+                    continue;
+                }
                 if !first_block {
                     out.push('\n');
                 }
@@ -530,6 +616,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             for (opt_alias, inner_ty) in &self.opt_types {
+                if self.type_skipped(opt_alias) {
+                    continue;
+                }
                 if !first_block {
                     out.push('\n');
                 }
@@ -573,14 +662,21 @@ impl<'a> Emitter<'a> {
             }
             self.emit_struct_mono_types(&mut out, true, has_main);
             for (res_alias, (ok_ty, err_ty)) in &self.res_types {
+                if self.type_skipped(res_alias) {
+                    continue;
+                }
                 if !first_block {
                     out.push('\n');
                 }
                 first_block = false;
+                // Non-variant record so managed payloads (String, [T], ...)
+                // are legal under FPC's "managed types in variant records"
+                // restriction. Both branch fields exist; only the active one
+                // is meaningful for the current IsOk tag.
                 let _ = writeln!(out, "  {res_alias} = record");
-                let _ = writeln!(out, "      case IsOk: Boolean of");
-                let _ = writeln!(out, "        True: (Ok_: {});", ok_ty.pascal_type(self.interner));
-                let _ = writeln!(out, "        False: (Err_: {});", err_ty.pascal_type(self.interner));
+                let _ = writeln!(out, "      IsOk: Boolean;");
+                let _ = writeln!(out, "      Ok_: {};", ok_ty.pascal_type(self.interner));
+                let _ = writeln!(out, "      Err_: {};", err_ty.pascal_type(self.interner));
                 let _ = writeln!(out, "    end;");
             }
             out.push('\n');
@@ -799,11 +895,13 @@ impl<'a> Emitter<'a> {
                 "function {opt_alias}_some(v: {inner_pas}): {opt_alias}; inline;"
             );
             out.push_str("begin\n");
+            let _ = writeln!(out, "  Result := Default({opt_alias});");
             out.push_str("  Result.present := True;\n");
             out.push_str("  Result.value := v;\n");
             out.push_str("end;\n\n");
             let _ = writeln!(out, "function {opt_alias}_none: {opt_alias}; inline;");
             out.push_str("begin\n");
+            let _ = writeln!(out, "  Result := Default({opt_alias});");
             out.push_str("  Result.present := False;\n");
             out.push_str("end;\n\n");
         }
@@ -822,6 +920,7 @@ impl<'a> Emitter<'a> {
                 "function {res_alias}_ok({ok_pref}v: {ok_pas}): {res_alias}; inline;"
             );
             out.push_str("begin\n");
+            let _ = writeln!(out, "  Result := Default({res_alias});");
             out.push_str("  Result.IsOk := True;\n");
             out.push_str("  Result.Ok_ := v;\n");
             out.push_str("end;\n\n");
@@ -830,6 +929,7 @@ impl<'a> Emitter<'a> {
                 "function {res_alias}_err(e: {err_pas}): {res_alias}; inline;"
             );
             out.push_str("begin\n");
+            let _ = writeln!(out, "  Result := Default({res_alias});");
             out.push_str("  Result.IsOk := False;\n");
             out.push_str("  Result.Err_ := e;\n");
             out.push_str("end;\n\n");

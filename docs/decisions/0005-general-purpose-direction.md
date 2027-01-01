@@ -35,6 +35,13 @@ Pawift는 `@realtime`(Track A)과 일반/`@cold`(Track B) 투트랙, 정적 effe
 - **Phase 3**: 패키지 매니저(`pawift.toml` 의존성+락), 실질적 포매터, LSP, 테스트 프레임워크/문서 생성, Windows→macOS→ARM64 CI 복원.
 - **Phase 4**: Dogfooding 기준: "`@pas` 0줄로 작성된 비-DSP CLI 앱이 의존성·테스트를 갖추고 Linux+다른 OS에서 빌드·실행된다."
 
+## 진행 상황 (Phase 0 첫 과제 완료)
+
+- `Result`를 FPC 비변형 레코드(`IsOk`/`Ok_`/`Err_`)로 변경하고 생성자를 `Default(T)` 초기화하도록 수정 → `Result<String, E>` 등 관리형 payload 지원. `size_of`도 새 레이아웃에 맞춤.
+- 다중 유닛 구조적 타입 별칭(`Result`/`Optional`/`Span`/`Ptr`/고정·동적 배열/함수 포인터)에 전역 소유자 규칙 도입: 먼저 필요한 유닛이 선언하고 이후 유닛은 재선언을 건너뛰고 `uses`에 소유자를 추가(전이 의존 포함). `lib/fs.sw`를 `Result<String, IoError>` API로 되돌림.
+- 테스트: `tests/multiunit.rs::mu_cross_unit_managed_result_type_identity`(직접/전이 유닛 + 관리형 Result 반환·로컬 생성, FPC 실행까지), `tests/fs.rs` Result 기반으로 갱신.
+- 다음 작업: `?` 전파 연산자 설계, 교차 유닛 const-generic struct 모노/메서드, 그 후 Phase 1 제네릭 타입(`Box<T>`)·컬렉션.
+
 ## 결과와 주의점
 
 - Track B 코드가 ARC와 관리형 컬렉션을 쓰더라도 Track A 경계(`E0301`, `@realtime`에서 `Box`/클로저 금지)는 그대로 유지한다.

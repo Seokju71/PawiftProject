@@ -205,3 +205,92 @@ fn mu_n11_qualified_private_access() {
         "E0442",
     );
 }
+
+#[test]
+fn mu_cross_unit_managed_result_type_identity() {
+    let out = compile_units_in_memory(
+        "app",
+        &units(&[
+            (
+                "a",
+                r#"@pub func pick(okflag: bool) -> Result<String, f32> { if okflag { return ok("hello"); } return err(-1.0f32); }"#,
+            ),
+            (
+                "b",
+                r#"import a; @pub func forward(okflag: bool) -> Result<String, f32> { return a.pick(okflag); }"#,
+            ),
+            (
+                "app",
+                r#"import b;
+func local() -> Result<String, f32> { return ok("local"); }
+func main() -> i32 {
+  match b.forward(true) {
+    ok(let s) => { if s == "hello" { return 0; } return 1; }
+    err(let e) => { return 2; }
+  }
+  match local() {
+    ok(let s) => { if s == "local" { return 0; } return 1; }
+    err(let e) => { return 2; }
+  }
+  return 3;
+}"#,
+            ),
+        ]),
+        true,
+    );
+    assert!(!out.has_errors(), "unexpected diagnostics: {:?}", out.diags);
+    let app = out
+        .units
+        .iter()
+        .find(|(n, _)| n == "app")
+        .map(|(_, p)| p.as_str())
+        .expect("app unit emitted");
+    let a_pas = out
+        .units
+        .iter()
+        .find(|(n, _)| n == "a")
+        .map(|(_, p)| p.as_str())
+        .expect("a unit emitted");
+    assert!(
+        a_pas.contains("TRes_s_f32 = record"),
+        "owner unit should declare the Result type:\n{a_pas}"
+    );
+    assert!(
+        !app.contains("TRes_s_f32 = record"),
+        "consumer unit must reuse the imported Result type:\n{app}"
+    );
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = std::env::temp_dir().join(format!("pawift_mu_res_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    for (name, pas) in &out.units {
+        fs::write(tmp.join(format!("{name}.pas")), pas).unwrap();
+    }
+    let rt_dir = manifest.join("runtime");
+    let fpc_out = Command::new("fpc")
+        .args([
+            "-O3",
+            "-CfSSE42",
+            "-Cr-",
+            "-Sew",
+            "-dS2P_RT_GUARD",
+            &format!("-Fu{}", rt_dir.display()),
+            &format!("-Fu{}", tmp.display()),
+            &format!("-FE{}", tmp.display()),
+        ])
+        .arg(tmp.join("app.pas"))
+        .output()
+        .expect("failed to invoke fpc");
+    assert!(
+        fpc_out.status.success(),
+        "fpc failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fpc_out.stdout),
+        String::from_utf8_lossy(&fpc_out.stderr)
+    );
+    let run = Command::new(tmp.join("app"))
+        .status()
+        .expect("failed to execute app");
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(run.code(), Some(0));
+}

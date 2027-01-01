@@ -323,9 +323,16 @@ impl Type {
                 align_up(1, a) + s
             }
             Type::Result { ok, err } => {
-                let a = ok.align_of(structs, enums)?.max(err.align_of(structs, enums)?);
-                let s = ok.size_of(structs, enums)?.max(err.size_of(structs, enums)?);
-                align_up(align_up(1, a) + s, a)
+                // Matches the emitted non-variant record: IsOk tag, Ok_, Err_.
+                let ok_a = ok.align_of(structs, enums)?;
+                let err_a = err.align_of(structs, enums)?;
+                let a = ok_a.max(err_a);
+                let ok_s = ok.size_of(structs, enums)?;
+                let err_s = err.size_of(structs, enums)?;
+                let mut off = align_up(1, a);
+                off = align_up(off, ok_a) + ok_s;
+                off = align_up(off, err_a) + err_s;
+                align_up(off, a)
             }
             Type::Struct(sym) => {
                 let def = structs.get(sym)?;
