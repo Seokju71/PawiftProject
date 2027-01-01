@@ -367,3 +367,56 @@ func touch() {
         "E0445",
     );
 }
+
+#[test]
+fn borrow_span_derived_from_enum_payload_e0445() {
+    assert_diag(
+        r#"
+enum Msg { data([f32]) }
+func make() -> Msg {
+  var a: [f32];
+  a.push(1.0f32);
+  return Msg.data(a);
+}
+func main() -> i32 {
+  var m: Msg = make();
+  match m {
+    Msg.data(let d) => {
+      let sp: Span<f32> = d.span();
+      m = make();
+      if sp[0] == 1.0f32 { return 0; }
+    }
+  }
+  return 1;
+}
+"#,
+        "E0445",
+    );
+}
+
+#[test]
+fn borrow_span_derived_from_enum_payload_after_last_use_clean() {
+    assert_clean(
+        r#"
+enum Msg { data([f32]) }
+func make() -> Msg {
+  var a: [f32];
+  a.push(1.0f32);
+  return Msg.data(a);
+}
+func main() -> i32 {
+  var m: Msg = make();
+  var acc: f32 = 0.0f32;
+  match m {
+    Msg.data(let d) => {
+      let sp: Span<f32> = d.span();
+      acc = sp[0];
+      m = make();
+    }
+  }
+  if acc == 1.0f32 { return 0; }
+  return 1;
+}
+"#,
+    );
+}

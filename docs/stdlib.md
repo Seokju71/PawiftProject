@@ -1,0 +1,55 @@
+# 빌트인과 표준 라이브러리
+
+> 역할: 빌트인 함수·메서드 표와 `/lib/` 표준 모듈 API를 정의
+> 기준 버전: v0.1.0 (상태 스냅샷 2026-12-27)
+> 연관 문서: [index](index.md), [types](types.md), [memory-model](memory-model.md), [effects-ffi](effects-ffi.md)
+
+## 1. 빌트인 함수·메서드
+
+| 빌트인 | 시그니처 / 사용법 | `@realtime` | 비고 |
+| :--- | :--- | :---: | :--- |
+| `idiv(a, b)` | `(Int, Int) -> Int` | 예 | 정수 나눗셈(`div`); `/`는 부동소수점 전용 |
+| `some(v)` / `none` | `T -> T?` / `T?` | 예 | 옵셔널 생성자 |
+| `ok(v)` / `err(e)` | `T -> Result<T, E>` / `E -> Result<T, E>` | 예 | Result 생성자 |
+| `min(a, b)` / `max(a, b)` | `<T: Numeric>(T, T) -> T` | 예 | 다형적 min/max |
+| `clamp(x, lo, hi)` | `<T: Numeric>(T, T, T) -> T` | 예 | `x`를 `[lo, hi]`로 클램프 |
+| `fma(a, b, c)` | `(f32, f32, f32) -> f32` (또는 `f64`) | 예 | AVX2 타깃 필요(아니면 `E0413`) |
+| `bitcast<T>(x)` | 동일 크기 스칼라 비트 재해석 | 예 | 예: `bitcast<u32>(1.0f32)` |
+| `copy(&dst, src)` | 겹침 안전 명시적 제자리 복사(`Move`) | 예 | `E0404`/`E0405`를 의도적으로 우회 |
+| `null_ptr()` | `-> Ptr<T>` 또는 `MutPtr<T>` | 예 | 타입 있는 `nil` raw pointer |
+| `span_from_raw(p, n)` | `(Ptr<T>\|MutPtr<T>, i32) -> Span<T>` | 예 | `unsafe` 필요(`E0437`) |
+| `enable_ftz_daz()` | `() -> void` | 예 | x86_64 MXCSR `$8040` 설정(비-x86_64 no-op) |
+| `Arena(buf)` / `.alloc<T>(n)` / `.reset()` / `.remaining()` / `.claim()` | 스크래치 범프 할당기 | 예 | 16B 정렬; 오버플로 `rt_trap`; `claim()`은 스레드 소유권 이전(가드 검사) |
+| `thread_id()` | `() -> u64` | 예 | 호출 스레드를 식별하는 TLS-anchor 주소 |
+| `rt_trap()` | `() -> void` | 예 | 즉시 `Halt(1)`(가드 검사용) |
+| `arr.span()` / `da.span()` / `b"..."` | `-> Span<T>` / `Span<u8>` | 예 | 비소유 뷰 / 정적 ROM 바이트 |
+| `print(...)` / `println(...)` | `String`, `bool`, 수치 인자(`Io`) | **아니오** | `Write` / `WriteLn` 방출(`@realtime`에서 `E0301`) |
+| `s.len` / `s.is_empty` / `s.bytes()` / `s.c_str()` | `String` 프로퍼티·브리지 | **아니오** | UTF-8 바이트 길이 / `Span<u8>` / `Ptr<u8>` |
+| `da.push(v)` / `.resize(n)` / `.clear()` / `.clone()` | `@cold` `[T]` 메서드(`Alloc`) | **아니오** | `@realtime`에서 `E0301` |
+
+### 1.1 문자열·바이트 브리지 요약
+
+- 보간·멀티라인·Raw 리터럴 문법은 [syntax.md](syntax.md)를 참조한다.
+- `s.bytes()`는 UTF-8 바이트 `Span<u8>`을 반환해 Track A로 0-복사 전달한다.
+- `s.c_str()`는 C ABI용 `Ptr<u8>`을 반환한다.
+- `b"..."`는 `@realtime`에서 힙 할당 없이 정적 바이트 슬라이스(`Span<u8>`)를 제공한다.
+- `FixedStr64`는 64B 스택 버퍼다(아래 `fixed_str` 참조).
+
+## 2. 표준 라이브러리 모듈 (`/lib/`, `-I` 없이 자동 import)
+
+- **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_f32`. 파싱 함수는 `Result<T, ParseError>`를 반환한다.
+- **`import fixed_str;`** (`@realtime`): `FixedStr64`(64B 스택), `fixed_str64_empty()`, `.clear()`, `.push_byte(b)`, `.push_bytes(Span<u8>)`, `.equals(Span<u8>)`.
+- **`import math;`** (`@realtime`, 외부 의존성 0):
+  - 상수: `PI_F32`, `TAU_F32`, `HALF_PI_F32`, `LN2_F32`, `LN10_F32`, `PI_F64`, `TAU_F64`
+  - 함수: `abs_*`, `sqrt_*`, `floor_*`, `ceil_*`, `round_*`, `trunc_*`, `sin_*`, `cos_*`, `tan_f32`, `atan_f32`, `atan2_f32`, `exp_*`, `ln_*`, `log10_f32`, `pow_*`, `tanh_f32`, `lerp_*`, `smoothstep_f32`, `db_to_linear_f32`, `linear_to_db_f32`, `midi_to_hz_f32`, `fast_tanh_f32`, `fast_sin_f32`
+- **`import sync;`** (`@realtime`): `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`, SPSC `RingBufferF32`.
+- **`import rand;`** (`@realtime`): xorshift64* `RngState` (`rng_seed`, `next_u64`, `next_f32`, `range_i32`).
+- **`import time;`**: `monotonic_ms()`, `monotonic_us()` (`@realtime`), `sleep_ms(ms)` (`@cold`) via `@pas_uses`.
+- **`import fixed_map;`**: 64슬롯 `FixedMapI32F32` (`fixed_map_init`, `@cold` `set`/`freeze`, `@realtime` O(1) `get_or`/`has`).
+- **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path, &out) -> i32`, `write_text(path, text) -> i32`. 반환값은 `fs.IO_OK`/`fs.IO_OPEN_FAILED`/`fs.IO_READ_FAILED`/`fs.IO_WRITE_FAILED` 상태 코드다(유닛 한정 상수 `fs.IO_*`로 접근).
+
+## 3. 수학·동시성 관련 참고
+
+- `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`는 `Numeric` 타입에서 사용 가능한 `@realtime` 빌트인이다.
+- `enable_ftz_daz()`의 플랫폼·런타임 동작은 [runtime-constraints.md](runtime-constraints.md)를 참조한다.
+- `Arena`, `Span`, `Ptr`의 수명·정렬·탈출 규칙은 [memory-model.md](memory-model.md)를 참조한다.

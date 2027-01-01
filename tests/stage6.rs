@@ -150,13 +150,96 @@ func main() -> i32 { return 0; }
 }
 
 #[test]
-fn global_write_in_realtime_warns_w0451() {
+fn global_write_in_realtime_requires_annotation_e0453() {
     assert_diag(
         r#"
 var g_count: i32 = 0;
 @realtime
 func bump() {
   g_count = g_count + 1;
+}
+func main() -> i32 { return 0; }
+"#,
+        "E0453",
+    );
+}
+
+#[test]
+fn thread_local_global_write_in_realtime_clean() {
+    assert_no_diag(
+        r#"
+@thread_local
+var g_count: i32 = 0;
+@realtime
+func bump() {
+  g_count = g_count + 1;
+}
+func main() -> i32 { return 0; }
+"#,
+        "E0453",
+    );
+}
+
+#[test]
+fn shared_global_direct_write_in_realtime_e0453() {
+    assert_diag(
+        r#"
+@shared
+var g_count: i32 = 0;
+@realtime
+func bump() {
+  g_count = 1;
+}
+func main() -> i32 { return 0; }
+"#,
+        "E0453",
+    );
+}
+
+#[test]
+fn shared_global_direct_read_in_realtime_e0453() {
+    assert_diag(
+        r#"
+@shared
+var g_count: i32 = 0;
+@realtime
+func peek() -> i32 {
+  return g_count;
+}
+func main() -> i32 { return 0; }
+"#,
+        "E0453",
+    );
+}
+
+#[test]
+fn pas_global_write_in_realtime_e0450() {
+    assert_diag(
+        r#"
+var g_count: i32 = 0;
+@realtime
+func bump() {
+  var local: i32 = 0;
+  @pas {
+    g_count := g_count + 1;
+    local := 1;
+  }
+}
+func main() -> i32 { return 0; }
+"#,
+        "E0450",
+    );
+}
+
+#[test]
+fn pas_global_write_in_cold_warns_w0451() {
+    assert_diag(
+        r#"
+var g_count: i32 = 0;
+func bump() {
+  @pas {
+    g_count := g_count + 1;
+  }
 }
 func main() -> i32 { return 0; }
 "#,

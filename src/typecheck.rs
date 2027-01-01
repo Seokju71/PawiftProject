@@ -311,6 +311,8 @@ pub fn check_with_context(
         ext_methods: HashMap::new(),
         global_types: HashMap::new(),
         global_mut: HashMap::new(),
+        global_shared: HashSet::new(),
+        global_thread_local: HashSet::new(),
         func_sigs: Vec::new(),
         func_decl_indices: HashMap::new(),
         func_by_name: HashMap::new(),
@@ -355,6 +357,7 @@ pub fn check_with_context(
         current_struct: None,
         current_mutating: false,
         current_is_realtime: false,
+        suppress_shared_read: false,
         current_generic_env: HashMap::new(),
         current_type_subst: HashMap::new(),
         decl_counter: 0,
@@ -406,6 +409,8 @@ struct TypeChecker<'a> {
     ext_methods: HashMap<(Type, Sym), ExtMethodSig>,
     global_types: HashMap<Sym, Type>,
     global_mut: HashMap<Sym, bool>,
+    global_shared: HashSet<Sym>,
+    global_thread_local: HashSet<Sym>,
     func_sigs: Vec<FuncSig>,
     func_decl_indices: HashMap<usize, FuncId>,
     func_by_name: HashMap<Sym, Vec<FuncId>>,
@@ -450,6 +455,7 @@ struct TypeChecker<'a> {
     current_struct: Option<Sym>,
     current_mutating: bool,
     current_is_realtime: bool,
+    suppress_shared_read: bool,
     current_generic_env: HashMap<Sym, Option<Sym>>,
     current_type_subst: HashMap<Sym, Type>,
     decl_counter: u32,
@@ -461,10 +467,26 @@ struct TypeChecker<'a> {
 
 impl<'a> TypeChecker<'a> {
     fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        let msg = msg.into();
+        if self
+            .diags
+            .iter()
+            .any(|d| d.code == code && d.span == span && d.message == msg)
+        {
+            return;
+        }
         self.diags.push(Diag::error(code, msg, span));
     }
 
     fn warning(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        let msg = msg.into();
+        if self
+            .diags
+            .iter()
+            .any(|d| d.code == code && d.span == span && d.message == msg)
+        {
+            return;
+        }
         self.diags.push(Diag::warning(code, msg, span));
     }
 
@@ -742,6 +764,24 @@ impl<'a> TypeChecker<'a> {
                     self.check_top_name(&mut seen_lower, *name, false, *span);
                     if let Some(al) = self.parse_align_attr(attrs) {
                         self.align_attrs.insert(*name, al);
+                    }
+                    let is_shared = self.has_attr(attrs, "shared");
+                    let is_tls = self.has_attr(attrs, "thread_local");
+                    if is_shared && is_tls {
+                        self.error(
+                            "E0453",
+                            format!(
+                                "global '{}' cannot be both @shared and @thread_local",
+                                self.interner.resolve(*name)
+                            ),
+                            *span,
+                        );
+                    }
+                    if is_shared {
+                        self.global_shared.insert(*name);
+                    }
+                    if is_tls {
+                        self.global_thread_local.insert(*name);
                     }
                     let resolved = self.resolve_type(ty);
                     self.global_types.insert(*name, resolved);
@@ -2258,7 +2298,7 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::Ident { name, .. } => self
                 .lookup_var(*name, scopes)
-                .and_then(|info| info.borrow_origin),
+                .and_then(|info| info.borrow_origin.or(info.match_origin)),
             Expr::Index { base, index, .. } => {
                 if matches!(index.as_ref(), Expr::Range { .. }) {
                     self.expr_borrow_origin(base, scopes)
@@ -2271,7 +2311,7 @@ impl<'a> TypeChecker<'a> {
                 if let Expr::Member { base, name, .. } = callee.as_ref() {
                     match self.interner.resolve(*name) {
                         "span" | "bytes" | "c_str" | "alloc" => {
-                            self.root_and_decl(base, scopes)
+                            self.span_base_origin(base, scopes)
                         }
                         "ptr" => self.expr_borrow_origin(base, scopes),
                         _ => None,
@@ -2282,6 +2322,23 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Backing origin for a `.span()`/`.bytes()`/`.c_str()`/`.alloc()` receiver.
+    /// A zero-copy match payload binding aliases its scrutinee, so redirect
+    /// through `match_origin` instead of treating the binding as a new root.
+    fn span_base_origin(
+        &self,
+        base: &Expr,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) -> Option<(Sym, u32)> {
+        let (root, decl) = self.root_and_decl(base, scopes)?;
+        if let Some(info) = self.lookup_var(root, scopes) {
+            if let Some(mo) = info.match_origin {
+                return Some(mo);
+            }
+        }
+        Some((root, decl))
     }
 
     fn borrow_is_live(&self, sym: &Sym, span: Span) -> bool {
@@ -2326,9 +2383,44 @@ impl<'a> TypeChecker<'a> {
     fn note_receiver_mut(&mut self, base: &Expr, scopes: &[HashMap<Sym, VarInfo>]) {
         if let Some((root, decl)) = self.root_and_decl(base, scopes) {
             if decl == 0 && self.is_global_root(root, scopes) {
-                self.note_global_mut(root);
+                self.check_global_write(root, base.span());
             }
         }
+    }
+
+    /// Enforce the global-access model. In `@realtime`:
+    /// - `@thread_local` globals may be read/written directly (single-thread state);
+    /// - `@shared` globals may not be written (or directly read) — pass `&g` to
+    ///   an atomic helper instead;
+    /// - unannotated mutable globals are rejected (E0453) so ownership is explicit.
+    /// Outside `@realtime` any mutable global write is allowed; the mutation is
+    /// recorded for cross-function borrow analysis.
+    fn check_global_write(&mut self, root: Sym, span: Span) {
+        if !self.global_mut.get(&root).copied().unwrap_or(false) {
+            return;
+        }
+        if self.current_is_realtime {
+            if self.global_shared.contains(&root) {
+                self.error(
+                    "E0453",
+                    format!(
+                        "@realtime function writes @shared global '{}' directly; use atomic_* helpers with '&'",
+                        self.interner.resolve(root)
+                    ),
+                    span,
+                );
+            } else if !self.global_thread_local.contains(&root) {
+                self.error(
+                    "E0453",
+                    format!(
+                        "@realtime function writes global '{}' without an ownership annotation; add @thread_local (single-thread state) or @shared (atomic helpers only)",
+                        self.interner.resolve(root)
+                    ),
+                    span,
+                );
+            }
+        }
+        self.note_global_mut(root);
     }
 
     fn live_global_borrows(
@@ -2451,6 +2543,73 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Track global variables written by a raw `@pas` block. Inside
+    /// `@realtime` this is an error (E0450: the effect system trusts `@pas`
+    /// only for declared effects, not for global mutation); elsewhere it
+    /// warns (W0451) and records the mutation for cross-function borrow
+    /// analysis.
+    fn check_pas_global_writes(
+        &mut self,
+        code: &Sym,
+        span: Span,
+        scopes: &[HashMap<Sym, VarInfo>],
+    ) {
+        let text = self.interner.resolve(*code).to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        for root in pas_written_roots(&text) {
+            let lower = root.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            if scopes
+                .iter()
+                .any(|sc| sc.keys().any(|k| self.interner.resolve(*k).to_ascii_lowercase() == lower))
+            {
+                continue;
+            }
+            if let Some(st_name) = self.current_struct {
+                if let Some(def) = self.structs.get(&st_name) {
+                    if def
+                        .fields
+                        .iter()
+                        .any(|(f, _)| self.interner.resolve(*f).to_ascii_lowercase() == lower)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let global = self
+                .global_types
+                .keys()
+                .copied()
+                .find(|k| self.interner.resolve(*k).to_ascii_lowercase() == lower);
+            let Some(gsym) = global else { continue };
+            if !self.global_mut.get(&gsym).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.current_is_realtime {
+                self.error(
+                    "E0450",
+                    format!(
+                        "@pas block in @realtime function writes global '{}' (move state to an explicit inout parameter or remove the write)",
+                        self.interner.resolve(gsym)
+                    ),
+                    span,
+                );
+            } else {
+                self.warning(
+                    "W0451",
+                    format!(
+                        "@pas block writes global '{}' (mutation is tracked for borrow analysis, not for effects)",
+                        self.interner.resolve(gsym)
+                    ),
+                    span,
+                );
+            }
+            self.note_global_mut(gsym);
+        }
+    }
+
     /// Error E0445 if mutating `backing` at `span` would dangle a live borrow.
     fn check_borrow_mutation(
         &mut self,
@@ -2460,7 +2619,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         let Some((root, decl)) = backing else { return };
         if decl == 0 && self.is_global_root(root, scopes) {
-            self.note_global_mut(root);
+            self.check_global_write(root, span);
         }
         let mut live_name: Option<Sym> = None;
         for sc in scopes.iter() {
@@ -3044,8 +3203,8 @@ impl<'a> TypeChecker<'a> {
                 if !self.is_rvo_constructor(rhs) {
                     self.check_copy_size(&lhs_ty, "E0404", *span);
                 }
-                // Reassigning a String/[T]/Arena backing store dangles live borrows.
-                if matches!(lhs_ty, Type::String | Type::DynArray(_) | Type::Arena) {
+                // Reassigning a backing store (or any alias root) dangles live borrows.
+                {
                     let backing = self.root_and_decl(lhs, scopes);
                     self.check_borrow_mutation(backing, *span, scopes);
                 }
@@ -3053,30 +3212,6 @@ impl<'a> TypeChecker<'a> {
                 {
                     let backing = self.root_and_decl(lhs, scopes);
                     self.check_match_mutation(backing, *span, scopes);
-                }
-                if let Some((root, decl)) = self.root_and_decl(lhs, scopes) {
-                    if decl == 0 && self.is_global_root(root, scopes) {
-                        self.note_global_mut(root);
-                    }
-                }
-                // Global mutation inside @realtime is untracked by the effect
-                // system: warn (not an error; DSP state in globals is common).
-                if self.current_is_realtime {
-                    if let Some((root, _)) = self.root_and_decl(lhs, scopes) {
-                        if self.lookup_var(root, scopes).is_none()
-                            && self.lookup_self_field(root).is_none()
-                            && self.global_mut.get(&root).copied().unwrap_or(false)
-                        {
-                            self.warning(
-                                "W0451",
-                                format!(
-                                    "assignment to global '{}' inside @realtime function (not tracked by the effect system; ensure single-threaded ownership)",
-                                    self.interner.resolve(root)
-                                ),
-                                *span,
-                            );
-                        }
-                    }
                 }
                 // Storing a borrowed pointer into a field/element escapes it.
                 if !matches!(lhs, Expr::Ident { .. }) {
@@ -3253,6 +3388,7 @@ impl<'a> TypeChecker<'a> {
                 if self.current_is_realtime {
                     self.check_pas_realtime_tokens(code, *span);
                 }
+                self.check_pas_global_writes(code, *span, scopes);
                 false
             }
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => false,
@@ -4075,6 +4211,19 @@ impl<'a> TypeChecker<'a> {
                     return self.record_expr_ty(*span, ft);
                 }
                 if let Some(ty) = self.global_types.get(name).cloned() {
+                    if self.current_is_realtime
+                        && !self.suppress_shared_read
+                        && self.global_shared.contains(name)
+                    {
+                        self.error(
+                            "E0453",
+                            format!(
+                                "@realtime function reads @shared global '{}' directly; use atomic_* helpers with '&'",
+                                self.interner.resolve(*name)
+                            ),
+                            *span,
+                        );
+                    }
                     return self.record_expr_ty(*span, ty);
                 }
                 self.error(
@@ -5811,7 +5960,15 @@ impl<'a> TypeChecker<'a> {
                         let backing = self.root_and_decl(operand, scopes);
                         self.check_borrow_mutation(backing, *addr_sp, scopes);
                         self.check_match_mutation(backing, *addr_sp, scopes);
+                        if let Some((root, decl)) = backing {
+                            if decl == 0 && self.is_global_root(root, scopes) {
+                                self.check_global_write(root, *addr_sp);
+                            }
+                        }
+                        let prev = self.suppress_shared_read;
+                        self.suppress_shared_read = true;
                         self.check_expr(operand, pty, scopes);
+                        self.suppress_shared_read = prev;
                     }
                     _ => {
                         self.error(
@@ -5832,6 +5989,216 @@ impl<'a> TypeChecker<'a> {
             }
         }
     }
+}
+
+/// Heuristic scan of raw `@pas` text for identifiers that are written via
+/// `:=`, `Inc`/`Dec`/`FillChar`/`SetLength`/`Delete`/`Insert`/`Read`/`ReadLn`
+/// or the destination of `Move`. Comments and string literals are skipped.
+/// Returns the root identifier of each written lvalue chain.
+fn pas_written_roots(code: &str) -> Vec<String> {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tk {
+        Ident(String),
+        Sym(&'static str),
+        Other,
+    }
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    let mut toks: Vec<Tk> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(Tk::Other);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'{' {
+            while i < bytes.len() && bytes[i] != b'}' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        if b == b'(' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b')') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(Tk::Ident(code[start..i].to_string()));
+            continue;
+        }
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+            toks.push(Tk::Sym(":="));
+            i += 2;
+            continue;
+        }
+        match b {
+            b'.' => toks.push(Tk::Sym(".")),
+            b'^' => toks.push(Tk::Sym("^")),
+            b'[' => toks.push(Tk::Sym("[")),
+            b']' => toks.push(Tk::Sym("]")),
+            b'(' => toks.push(Tk::Sym("(")),
+            b')' => toks.push(Tk::Sym(")")),
+            b',' => toks.push(Tk::Sym(",")),
+            _ => toks.push(Tk::Other),
+        }
+        i += 1;
+    }
+
+    // Root identifier of an lvalue chain ending at token index `end` (inclusive).
+    fn chain_root(toks: &[Tk], mut j: usize) -> Option<String> {
+        let mut root: Option<String> = None;
+        loop {
+            match toks.get(j) {
+                Some(Tk::Ident(s)) => {
+                    root = Some(s.clone());
+                    if j == 0 {
+                        break;
+                    }
+                    j -= 1;
+                }
+                Some(Tk::Sym(".")) | Some(Tk::Sym("^")) => {
+                    if j == 0 {
+                        break;
+                    }
+                    j -= 1;
+                }
+                Some(Tk::Sym("]")) => {
+                    // Skip a balanced [...] index expression.
+                    let mut depth = 0i32;
+                    loop {
+                        match toks.get(j) {
+                            Some(Tk::Sym("]")) => depth += 1,
+                            Some(Tk::Sym("[")) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            None => break,
+                            _ => {}
+                        }
+                        if j == 0 {
+                            break;
+                        }
+                        j -= 1;
+                    }
+                    if j == 0 {
+                        break;
+                    }
+                    j -= 1;
+                }
+                _ => break,
+            }
+        }
+        root
+    }
+
+    // Root identifier of the first token of argument `arg_idx` of a call
+    // whose `(` is at index `open`.
+    fn call_arg_root(toks: &[Tk], open: usize, arg_idx: usize) -> Option<String> {
+        let mut depth = 0i32;
+        let mut cur = 0usize;
+        let mut i = open;
+        while i < toks.len() {
+            match toks.get(i) {
+                Some(Tk::Sym("(")) | Some(Tk::Sym("[")) => {
+                    if depth == 0 && i != open {
+                        // nested bracket handled by depth below
+                    }
+                    depth += 1;
+                }
+                Some(Tk::Sym(")")) | Some(Tk::Sym("]")) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some(Tk::Sym(",")) if depth == 1 => {
+                    cur += 1;
+                }
+                Some(Tk::Ident(s)) if depth == 1 && cur == arg_idx => {
+                    // Only accept if this is the first token of the argument.
+                    let first = !matches!(toks.get(i.wrapping_sub(1)), Some(Tk::Sym(".")) | Some(Tk::Sym("^")) | Some(Tk::Sym("]")));
+                    if first {
+                        return chain_root_end_forward(toks, i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Follow an identifier forward through `.field`/`[idx]` chain: the root
+    // is the first identifier itself.
+    fn chain_root_end_forward(_toks: &[Tk], i: usize) -> Option<String> {
+        match _toks.get(i) {
+            Some(Tk::Ident(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for idx in 0..toks.len() {
+        match &toks[idx] {
+            Tk::Sym(":=") => {
+                if idx > 0 {
+                    if let Some(r) = chain_root(&toks, idx - 1) {
+                        out.push(r);
+                    }
+                }
+            }
+            Tk::Ident(s) => {
+                let lower = s.to_ascii_lowercase();
+                if matches!(toks.get(idx + 1), Some(Tk::Sym("("))) {
+                    let muting: &[usize] = match lower.as_str() {
+                        "inc" | "dec" | "fillchar" | "setlength" | "delete" | "insert" => &[0],
+                        "move" => &[1],
+                        "read" | "readln" => &[0, 1, 2, 3],
+                        _ => &[],
+                    };
+                    for &ai in muting {
+                        if let Some(r) = call_arg_root(&toks, idx + 1, ai) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Collect every `Ident` use (name, lo offset) in a block, not descending

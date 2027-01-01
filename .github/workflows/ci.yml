@@ -25,16 +25,4 @@ jobs:
       - name: Test
         run: cargo test
 
-  macos-intel:
-    # macos-13 is the last Intel runner. FPC version floor (3.2.2) is
-    # verified on the Linux legs; macOS uses Homebrew's current FPC.
-    runs-on: macos-13
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install FPC
-        run: |
-          brew install fpc
-          fpc -iV
-      - name: Test
-        run: cargo test
+  # macOS/Windows verification is deferred; Linux x86_64 is the verified baseline.

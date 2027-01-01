@@ -57,6 +57,7 @@ COMMANDS:
     build [file.sw] [OPTIONS]               Compile .sw source or project to native binary
         --debug                             Debug build with RealtimeGuard (default)
         --release                           Release build (-O3 -CfSSE42)
+        --guard                             Enable debug runtime guards in release builds
         --emit-pas                          Emit .pas files only (skip fpc)
         -I <dir>                            Add unit import search directory
         -o <path>                           Output directory or binary path
@@ -202,6 +203,7 @@ struct BuildOpts {
     include_dirs: Vec<PathBuf>,
     output: Option<PathBuf>,
     release: bool,
+    guard: bool,
     emit_pas_only: bool,
     verbose: bool,
 }
@@ -212,6 +214,7 @@ fn parse_build_opts(args: &[String]) -> BuildOpts {
         include_dirs: Vec::new(),
         output: None,
         release: false,
+        guard: false,
         emit_pas_only: false,
         verbose: false,
     };
@@ -220,6 +223,7 @@ fn parse_build_opts(args: &[String]) -> BuildOpts {
         match args[i].as_str() {
             "--debug" => opts.release = false,
             "--release" => opts.release = true,
+            "--guard" => opts.guard = true,
             "--emit-pas" => opts.emit_pas_only = true,
             "-v" | "--verbose" => opts.verbose = true,
             "-I" => {
@@ -341,6 +345,9 @@ fn build_internal(opts: &BuildOpts) -> Option<PathBuf> {
     };
     if opts.release {
         cmd.arg("-O3").args(cpu_args).args(["-Cr-", "-Sew"]);
+        if opts.guard {
+            cmd.arg("-dS2P_RT_GUARD");
+        }
     } else {
         cmd.arg("-O1")
             .args(cpu_args)
@@ -460,6 +467,7 @@ fn cmd_test(args: &[String]) {
             include_dirs: Vec::new(),
             output: None,
             release: false,
+            guard: false,
             emit_pas_only: false,
             verbose: false,
         };

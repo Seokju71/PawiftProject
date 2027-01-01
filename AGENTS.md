@@ -1,42 +1,45 @@
-# Pawift (Swift-Style → Free Pascal Transpiler) — AGENTS.md
+# Pawift AGENTS.md
 
-## 1. 핵심 설계 원칙: 투트랙(Two-Track) 전략
+> 역할: 작업 시 상시 적용되는 빌드·검증 명령, 런타임/OS/버전 제약, 금지 규칙, 작업 원칙만 간단히 유지
+> 기준 버전: v0.1.0 (상태 스냅샷 2026-12-27)
+> 연관 문서: [docs/index.md](docs/index.md), [docs/runtime-constraints.md](docs/runtime-constraints.md), [docs/cli-and-build.md](docs/cli-and-build.md)
 
-> **이 트랜스파일러의 목적 중 `@realtime` 관련 항목과 일반 구문에선 문법적 슈가나 편의성을 우선으로 하는 투트랙 방식으로 구성한다.**
+## 1. 설계 원칙(요약)
 
-- **Track A — `@realtime` (실시간 DSP / 게임 핫 경로)**:
-  - 할당 0 (`Alloc | StringOp | Exception | Io` 정적 차단 E0301 + 디버그 `RealtimeGuard` 이중 검증).
-  - 예측 가능한 메모리·수치 동작: 고정 폭 수치, 64바이트 암묵 복사 금지(E0404/E0405), `Span<T>`, `Arena` 스크래치 할당, `@align(16|32)`, FTZ/DAZ, `@pas { ... }` 탈출구.
-- **Track B — 일반 / `@cold` 구문 (초기화·로딩·툴링·로직)**:
-  - 문법적 슈가와 작성 편의성을 우선한다 (`String`, 동적 배열 `[T]` + 최소 컨테이너 API, `Result<T, E>`, `Optional` + `??`, `let` 지연 초기화 등).
-  - 일반/편의 기능이 `@realtime` 경로로 누수되지 않도록 effect 전파 경계만 엄격히 지킨다.
+- Pawift는 `@realtime` 핫 패스를 위한 Track A와 일반/`@cold` 로직을 위한 Track B로 나뉜 투트랙 언어다.
+- 규칙의 정본은 [docs/architecture.md](docs/architecture.md), [docs/memory-model.md](docs/memory-model.md), [docs/effects-ffi.md](docs/effects-ffi.md)이며, 이 파일에는 작업 절차에 필요한 최소 요약만 둔다.
 
----
+## 2. 빌드·검증 명령
 
-## 2. 기술 스택 및 검증 환경
+```bash
+make build          # 디버그 컴파일러: cargo build → target/debug/pawift
+make release        # 릴리스 컴파일러: cargo build --release → target/release/pawift
+make test           # 전체 테스트: cargo test (FPC 호출 포함, 158개 스냅샷)
+make examples       # examples/ 샘플 전체 실행
+make install        # 릴리스 빌드 후 ~/.pawift 설치 (PREFIX=<dir> 가능)
+```
 
-- **구현 언어**: Rust (`rustc` / `cargo`) — `enum` + exhaustive `match` 기반 AST, 손수 재귀 하강 파서.
-- **타깃 컴파일러**: Free Pascal (`fpc >= 3.2.2`, 검증 버전 `3.2.2` / `3.2.4-rc2`; 플랫폼 `x86_64-linux`, `x86_64-macos` Intel), `{$mode objfpc}{$H+}`.
-- **표준 FPC 검증 플래그**: `-O3 -CfSSE42 -Cr- -Sew -dS2P_RT_GUARD` (경고 0 강제; `-CfSSE42`는 x86_64 전용이라 비-x86_64 호스트에서는 CLI가 생략).
-- **FPC 실측 주의사항**:
-  - `{$modeswitch pointermath}` / `{$modeswitch scopedenums}` 금지 → `{$POINTERMATH ON}` 사용.
-  - 함수 매개변수/반환 위치에 익명 고정 배열 금지 → `TA<N><elem>` 타입 별칭 필수.
-  - exhaustive `case` 꼬리 및 지연 초기화 `let`은 `-Sew` 미초기화 경고 방지를 위해 `Default(T)` 방출.
-  - Pascal 예약어(`label`, `set`, `result`, `end` 등)는 대소문자 무시 비교 후 `_` 접미사 망글링.
+- 특정 단계만 빠르게 검증할 때: `cargo test --test borrow --test stage7`
+- 새 Pascal Lowering 패턴은 먼저 `fpc -Sew`로 실제 컴파일·실행을 검증한 뒤 Emitter에 반영한다.
+- 전체 명령·옵션·탐색 규칙은 [docs/cli-and-build.md](docs/cli-and-build.md)를 따른다.
 
----
+## 3. 런타임/OS/버전 제약
 
-## 3. 규격 문서 (Single Source of Truth)
+- 구현 언어: Rust (`rustc`/`cargo`, std-only), 타깃 백엔드: Free Pascal `fpc >= 3.2.2` (`{$mode objfpc}{$H+}`), 검증 버전 `3.2.2`/`3.2.4-rc2`.
+- 플랫폼: 검증 기준선은 `x86_64-linux`. macOS(Intel)/Windows 실검증은 보류 중이며 Apple Silicon(ARM64)은 미지원, FTZ/DAZ asm도 준비되지 않았다.
+- `-Sew`(warning as errors)는 항상 활성화되어 생성 Pascal의 경고가 0이어야 한다.
+- Debug/Release FPC 플래그, `-CfSSE42`의 x86_64 호스트 한정 적용, CI 매트릭스는 [docs/runtime-constraints.md](docs/runtime-constraints.md)가 정본이다.
 
-구현 및 수정 시 아래 문서를 기준으로 삼는다:
+## 4. 금지 규칙
 
-- [doc/Pawift-AI-SPEC.md](doc/Pawift-AI-SPEC.md) — 단일 파일 규격: 어휘·EBNF·연산자 우선순위, 토큰·렉서·파서 결정표, 타입·심볼·오버로드·제네릭·`dyn`·effect·복사 규칙, 방출 순서·temp 풀·lowering·골든 테스트, 다중 유닛(`import`, `@pub`, `program` 방출), 확정된 언어 설계(`L1`~`L13`), 수직 절단 슬라이스 골든 및 부정 테스트
-- [doc/MANUAL.md](doc/MANUAL.md) — 한국어 매뉴얼 (언어 기능·진단 코드 총람)
-- [doc/STATUS.md](doc/STATUS.md) — 현재 진행 상태, 완료 단계, 남은 과제 및 재개 가이드 (작업 재개 시 가장 먼저 확인)
+- `{$modeswitch pointermath}` / `{$modeswitch scopedenums}` 금지 → `{$POINTERMATH ON}` 사용.
+- 함수 매개변수/반환 위치의 익명 고정 배열 금지 → `TA<N><elem>` 타입 별칭 필수.
+- exhaustive `case` 꼬리와 지연 초기화 `let`에는 `-Sew` 경고 방지를 위해 `Default(T)`를 방출한다.
+- Pascal 예약어(`label`, `set`, `result`, `end` 등)는 대소문자 무시 비교 후 `_` 접미사로 망글링한다.
+- `@realtime` 경로에 할당/문자열/예외/I/O를 누설하거나, 64B 초과 암묵 복사·Span 무효화·`inout` 앨리어싱 규칙을 우회하는 구현을 추가하지 않는다. 규범은 [docs/memory-model.md](docs/memory-model.md)와 [docs/effects-ffi.md](docs/effects-ffi.md)를 따른다.
 
----
+## 5. 작업 원칙
 
-## 4. 작업 원칙
-
-- 기능 추가·수정은 반드시 수직 절단(Slice 0 → 1 → 2 → 3 → Multiunit → L1~L13) 순서와 골든 테스트(L1~L5)로 검증한다.
-- 새로운 Pascal Lowering 패턴을 도입할 때는 먼저 `fpc -Sew`로 실제 컴파일·실행을 검증한 뒤 Emitter에 반영한다.
+- 기능 추가·수정은 수직 절단 순서(`Slice 0 → 1 → 2 → 3 → Multiunit → L1~L13`)와 골든 테스트(L1~L5)로 검증한다.
+- 구현·수정 시 [docs/index.md](docs/index.md)를 먼저 확인하고, 현재 상태·재개 정보는 [docs/status.md](docs/status.md)를 본다.
+- 폐기된 안·과거 논의·변경 이유는 현재 스펙 문서에 섞지 않고 [docs/decisions/](docs/decisions/README.md)에 격리한다.

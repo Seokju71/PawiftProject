@@ -239,3 +239,31 @@ fn cli_run_bare_relative_filename() {
     );
     assert!(tmp.join("main").exists(), "expected built binary next to main.sw");
 }
+
+#[test]
+fn cli_release_guard_enables_runtime_guard() {
+    let dir = std::env::temp_dir().join(format!("pawift_cli_guard_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.sw");
+    fs::write(&src, "func main() -> i32 { return 0; }\n").unwrap();
+    let out = Command::new(pawift_bin())
+        .args(["build", "--release", "--guard", "-v", src.to_str().unwrap()])
+        .output()
+        .expect("failed to run pawift build --release --guard -v");
+    assert!(
+        out.status.success(),
+        "release guard build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        log.contains("-dS2P_RT_GUARD"),
+        "expected guard define in fpc invocation, got: {log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
