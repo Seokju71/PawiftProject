@@ -1,4 +1,4 @@
-.PHONY: help build release install test examples snake vsix clean
+.PHONY: help build release install test examples vsix clean
 
 PREFIX ?=
 PAWIFT_BIN := ./target/release/pawift
@@ -10,7 +10,6 @@ help:
 	@echo "  make install    - Build release and install to ~/.pawift (or PREFIX=<dir>)"
 	@echo "  make test       - Run full Rust + FPC test suite (cargo test)"
 	@echo "  make examples   - Run all sample examples under examples/"
-	@echo "  make snake      - Run the interactive raylib Snake example"
 	@echo "  make vsix       - Rebuild VS Code .vsix and TextMate grammar"
 	@echo "  make clean      - Remove cargo target/ and example .pawift/ artifacts"
 
@@ -44,9 +43,6 @@ examples: release
 		examples/ex10_math_dsp.sw \
 		examples/ex11_topaz_features.sw
 	rm -rf examples/.pawift examples/ex07_multiunit/.pawift
-
-snake: release
-	$(PAWIFT_BIN) run examples/ex12_raylib_snake.sw
 
 vsix:
 	python3 -c 'import json, plistlib; g=json.load(open("editors/vscode/syntaxes/pawift.tmLanguage.json")); g.pop("$$schema", None); g["uuid"]="6A3D1C0F-7E2B-4D80-91A4-8B5C0D3E7F00"; plistlib.dump(g, open("editors/textmate/Pawift.tmbundle/Syntaxes/Pawift.tmLanguage","wb"), fmt=plistlib.FMT_XML, sort_keys=False)'

@@ -2043,7 +2043,14 @@ impl<'a> FnEmitter<'a> {
                 scrutinee, arms, ..
             } => {
                 let scr_ty = scrutinee.ty().clone();
-                let scr_str = self.emit_expr(scrutinee, depth, &HashMap::new());
+                let scr_orig = self.emit_expr(scrutinee, depth, &HashMap::new());
+                let scr_str = if matches!(scrutinee, Expr::Ident { .. }) {
+                    scr_orig
+                } else {
+                    let tmp = self.get_temp(scr_ty.clone());
+                    let _ = writeln!(self.body, "{ind}{tmp} := {scr_orig};");
+                    tmp
+                };
                 // Result<T, E> match: case r.IsOk of True: ... False: ... end;
                 if matches!(scr_ty, Type::Result { .. }) {
                     let _ = writeln!(self.body, "{ind}case {scr_str}.IsOk of");
@@ -2795,16 +2802,21 @@ impl<'a> FnEmitter<'a> {
                         CallTarget::BuiltinEnableFtzDaz => {
                             return "rt_enable_ftz_daz".to_string();
                         }
-                        CallTarget::BuiltinPrint { newline } => {
+                        CallTarget::BuiltinPrint { newline, stderr } => {
                             let parts: Vec<String> = args
                                 .iter()
                                 .map(|a| self.emit_expr(&a.value, depth, pre))
                                 .collect();
                             let call_name = if *newline { "WriteLn" } else { "Write" };
-                            if parts.is_empty() {
+                            let mut all_parts = Vec::new();
+                            if *stderr {
+                                all_parts.push("StdErr".to_string());
+                            }
+                            all_parts.extend(parts);
+                            if all_parts.is_empty() {
                                 return call_name.to_string();
                             }
-                            return format!("{call_name}({})", parts.join(", "));
+                            return format!("{call_name}({})", all_parts.join(", "));
                         }
                         CallTarget::StringBytes => {
                             if let Expr::Member { base, .. } = callee.as_ref() {
@@ -3338,10 +3350,11 @@ fn emit_intrinsic_call(name: &str, args: &[String]) -> String {
         "math_ln_f64" => format!("System.Ln({})", a(0)),
         "str_copy" => format!("System.Copy({}, {}, {})", a(0), a(1), a(2)),
         "str_pos" => format!("System.Pos({}, {})", a(0), a(1)),
-        "str_val_i32" | "str_val_f32" => {
+        "str_val_i32" | "str_val_i64" | "str_val_f32" => {
             format!("System.Val({}, {}, {})", a(0), a(1), a(2))
         }
         "str_from_u8_array" => format!("rt_str_from_dyn_u8({})", a(0)),
+        "rt_thread_spawn" => format!("rt_thread_spawn(Pointer({}))", a(0)),
         _ => {
             if args.is_empty() {
                 format!("{name}()")

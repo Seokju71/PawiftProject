@@ -6,7 +6,7 @@
 
 ## 1. 현재 상태 요약
 
-- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-01 갱신: 236개), 빌드 경고 0.
+- **테스트**: 전체 테스트 통과(`cargo test`, 2027-01-02 갱신: 247개), 빌드 경고 0.
 - **FPC 검증**: 생성 코드는 **FPC 3.2.2**와 **3.2.4** 양쪽에서 경고 0 확인(Linux x86_64).
 - **플랫폼 표기**: `fpc >= 3.2.2`, `x86_64-linux`를 검증 기준선으로 둔다. macOS/Windows 실검증은 보류(CI에서 macOS 잡 비활성).
 - **버전 관리**: git 저장소 초기화. 원격 `https://github.com/Seokju71/PawiftProject`(public), `main` 푸시 완료(2027-01-01 갱신), 로컬 작업 트리 클린.
@@ -16,12 +16,14 @@
 
 ## 2. 현재 남은 UB(신뢰 경계)
 
-남은 UB는 전부 **신뢰 경계**로 명시된 것뿐이다: `@effect`/`@pas_effect` 거짓 선언, `@send`/`@sync` 마커의 거짓 선언, `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 빌드의 수치 UB(`--guard`로 완화 가능), MPMC(다중 소비자) 및 링버퍼 직접 필드 조작. 상세 규칙은 [runtime-constraints.md](runtime-constraints.md)와 [effects-ffi.md](effects-ffi.md)를 참조한다.
+남은 UB는 전부 **신뢰 경계**로 명시된 것뿐이다: `@effect`/`@pas_effect` 거짓 선언, `@send`/`@sync` 마커의 거짓 선언, 비원자적 공유 메모리 동시 접근(데이터 레이스), `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 빌드의 수치 UB(`--guard`로 완화 가능), MPMC(다중 소비자) 및 링버퍼 직접 필드 조작. 상세 규칙은 [runtime-constraints.md](runtime-constraints.md)와 [effects-ffi.md](effects-ffi.md)를 참조한다.
 
 ## 3. 완료된 개선(2027-01-01)과 남은 과제
 
 완료:
+- 표준 라이브러리 최소 실사용 세트: `eprint`/`eprintln` 빌트인(stderr), 표준 `io`(`read_line`/`read_all`), `env`(`arg_count`/`arg`/`args`/`get`/`get_or`), `process`(`exit`), `fs` 확장(`exists`/`create_dir`/`remove_file`/`remove_dir`/`rename`/`current_dir`/`set_current_dir`), `str` 보강(`parse_i64`/`from_i32`/`from_bool`/`join`). `match` scrutinee가 식별자가 아니면 임시 변수에 1회만 평가하도록 Emitter를 수정해 `match io.read_line()` 같은 부수효과 호출의 중복 평가를 제거했다. `tests/practical.rs`(6개)와 `tests/fs.rs` 확장 테스트(1개) 추가.
 - P0 `@pas` 축소 기반: 표준 라이브러리 math/str/sync/time/fs/rand의 `@pas`를 `@intrinsic` 선언으로 대체하고, `@cfg(os/arch)` 조건부 선언 필터를 도입.
+- 우선순위 2 동시성 메모리 모델·기본 동기화 API: `sync`에 `AtomicOrdering`과 순서 지정 원자 연산(`atomic_load_i32_ord`/`atomic_store_i32_ord`/`atomic_add_i32_ord`/`atomic_cas_i32_ord`/`atomic_exchange_i32`/`atomic_fence`), pthread 기반 `Mutex`/`RwLock`/`Condvar`, `thread_spawn`/`ThreadHandle.join`, bounded blocking `Channel`을 추가했다. 블로킹/락 API는 `@effect(lock/blocking/syscall)`로 `@realtime` 경계에서 `E0301`로 차단되며, `@effect`가 메서드/확장 메서드의 직접 effect로도 전파되도록 타입체커를 보강했다. 런타임 가드의 `rt_depth`/`rt_alloc_count`를 `threadvar`로 바꿔 멀티스레드에서의 누수 오판을 제거했고, `cthreads`와 libc `clock_gettime`/`nanosleep`로 RTL `Math` 유닛 충돌을 피했다. `tests/concurrency.rs`에 순서 지정 원자 연산, E0301 거부, 뮤텍스/조건변수/RW락 멀티스레드 스트레스, 채널 try/close/멀티스레드 E2E 4개를 추가했다.
 - P1 FFI/effect/힙 확장: `@opaque struct Handle;` 본문 없는 핸들 타입과 C 전방 선언, `blocking`/`syscall`/`lock` effect의 `@realtime` 전파 차단, `heap_alloc<T>`/`heap_free<T>` 빌트인과 `heap` 표준 모듈(`Box<T>`, `Rc<T>`, `Arc<T>`).
 - 우선순위 1 메모리 소유권 안전성: `heap_free<T>`가 해제 전 `Finalize(p^)`로 관리형 필드를 정리하고, 디버그 가드 빌드는 할당 헤더·레지스트리·`$DD` 포이즈닝으로 이중 해제와 해제 후 접근을 탐지한다. `heap_check_access<T>` 빌트인과 `live_blocks`/`live_bytes`/`total_allocs`/`total_frees` 통계를 추가하고, `Box<T>`/`Rc<T>`/`Arc<T>`를 `@opaque`으로 전환해 외부 필드 접근을 차단하며 안전 메서드가 해제 후 접근을 검사한다. `tests/p1.rs`에 3개 회귀 테스트 추가.
 - 구조적 소스맵 도입: Emitter가 문장 span 마커를 방출해 `.pas` 줄 범위 → `.sw` span 매핑을 만들고(출력에서는 마커 제거), FPC 진단 역매핑이 매핑을 우선 사용하며 미매핑 보일러플레이트만 기존 폴백을 쓴다.
@@ -54,13 +56,13 @@
 1. **툴링**: 패키지 의존성(`pawift.toml` 의존성+락). 포매터·LSP·VS Code 연동은 1차 완료.
 2. **Apple Silicon(ARM64)**: `-CfSSE42` 생략은 완료. 남은 것: FPCR 기반 FTZ/DAZ asm, ARM64 실측.
 
-표준 라이브러리는 `Vec<T>`/`Map<K, V>` 제네릭 컬렉션, `fs`(`Result<String, IoError>` API), `sync`(SPSC/MPSC 링버퍼, `Send`/`Sync`), `StringBuilder`, `test` 단언 모듈, `params` 검증 타입까지 완료.
+표준 라이브러리는 `Vec<T>`/`Map<K, V>` 제네릭 컬렉션, `fs`(텍스트 I/O + 디렉터리/경로 조작), `env`/`io`/`process`(CLI 실사용), `sync`(SPSC/MPSC 링버퍼, `Send`/`Sync`, 순서 지정 원자 연산, Mutex/RwLock/Condvar/ThreadHandle/Channel), `StringBuilder`, `test` 단언 모듈, `params` 검증 타입까지 완료.
 
 ## 4. 재개 방법
 
 ```bash
 git pull                                      # 다른 환경에서 재개할 때 (원격: Seokju71/PawiftProject)
-cargo test                                    # 전체 225개 (FPC 필요: 테스트가 fpc 호출)
+cargo test                                    # 전체 247개 (FPC 필요: 테스트가 fpc 호출)
 cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 ```
 
@@ -88,7 +90,8 @@ cargo test --test borrow --test stage7        # 특정 단계만 빠르게
 | `lib/core/test.sw` | `@cold` fail-fast 테스트 단언(`assert_*`, `fail`) |
 | `lib/core/params.sw` | `@opaque` 검증 DSP 파라미터(`SampleRate`/`FrameCount`/`CutoffHz`)와 파서 |
 | `lib/vendor/raylib.sw` | raylib 5.x C ABI 래퍼(`@extern`+`@effect(io)`, `{$linklib raylib}`) |
-| `lib/core/fs.sw` | Track B 파일 읽기/쓰기(`read_text`/`write_text`, 상태 코드) |
+| `lib/core/fs.sw` | Track B 파일 읽기/쓰기와 디렉터리/경로 조작(`read_text`/`write_text`/`exists`/`create_dir`/`remove_*`/`rename`/`current_dir`/`set_current_dir`) |
+| `lib/core/env.sw` / `io.sw` / `process.sw` | Track B CLI 실사용 모듈(인자·환경 변수, 표준 입력, 종료 코드) |
 | `lib/core/vec.sw` / `lib/core/map.sw` | Track B 제네릭 컬렉션 `Vec<T>` / 선형 스캔 `Map<K, V>` |
 | `tests/borrow.rs` (19), `tests/aliasing.rs` (8), `tests/dyn_lifetime.rs` (6), `tests/concurrency.rs` (9), `tests/stage5.rs` (9), `tests/stage6.rs` (10), `tests/stage7.rs` (13), `tests/ir.rs` (5), `tests/multiunit.rs` (18), `tests/collections.rs` (3), `tests/stdlib.rs` (3), `tests/params.rs` (5), `tests/tooling.rs` (3), `tests/vendor.rs` (3) | 단계별 신규 테스트 |
 | `.github/workflows/ci.yml` | Linux FPC 버전 매트릭스 CI(macOS/Windows 보류) |

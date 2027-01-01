@@ -101,11 +101,10 @@ make release    # cargo build --release → target/release/pawift
 make install    # 릴리스 빌드 후 ~/.pawift 설치 (PREFIX=<dir> 가능)
 make test       # cargo test (전체 Rust + FPC 테스트)
 make examples   # examples/ 샘플 전체 실행
-make snake      # raylib 인터랙티브 스네이크 예제 실행
 make vsix       # VS Code .vsix와 TextMate 문법 재빌드
 make clean      # cargo clean 및 .pawift 산출물 삭제
 ```
 
 - 특정 테스트만: `cargo test --test borrow --test stage7`
-- `make examples`가 실행하는 샘플 목록: `examples/ex01_basics_control.sw`, `ex02_struct_generics_ext.sw`, `ex03_interface_dyn_fn.sw`, `ex04_optional_result.sw`, `ex05_realtime_dsp.sw`, `ex06_cold_bridge.sw`, `ex07_multiunit/main.sw`, `ex08_strings.sw`, `ex09_dsp_preset_parser.sw`, `ex10_math_dsp.sw`, `ex11_topaz_features.sw` (실행 후 `examples/.pawift` 및 `examples/ex07_multiunit/.pawift` 삭제). `examples/ex12_raylib_snake.sw`는 창을 띄우는 인터랙티브 예제라 `make examples`에서 제외되며 `make snake`(또는 `pawift run examples/ex12_raylib_snake.sw`)로 실행한다.
+- `make examples`가 실행하는 샘플 목록: `examples/ex01_basics_control.sw`, `ex02_struct_generics_ext.sw`, `ex03_interface_dyn_fn.sw`, `ex04_optional_result.sw`, `ex05_realtime_dsp.sw`, `ex06_cold_bridge.sw`, `ex07_multiunit/main.sw`, `ex08_strings.sw`, `ex09_dsp_preset_parser.sw`, `ex10_math_dsp.sw`, `ex11_topaz_features.sw` (실행 후 `examples/.pawift` 및 `examples/ex07_multiunit/.pawift` 삭제).
 - `make vsix`는 `editors/vscode/syntaxes/pawift.tmLanguage.json`을 읽어 `editors/textmate/Pawift.tmbundle/Syntaxes/Pawift.tmLanguage`를 갱신하고 `editors/vscode/build-vsix.py`를 실행한다.

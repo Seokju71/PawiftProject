@@ -6,12 +6,14 @@ unit s2p_rt;
 interface
 
 var
-  rt_depth: LongInt = 0;
-  rt_alloc_count: Int64 = 0;
   rt_heap_blocks_live: Int64 = 0;
   rt_heap_bytes_live: Int64 = 0;
   rt_heap_allocs_total: Int64 = 0;
   rt_heap_frees_total: Int64 = 0;
+
+threadvar
+  rt_depth: LongInt;
+  rt_alloc_count: Int64;
 
 type
   Pi8 = ^ShortInt;
@@ -100,6 +102,38 @@ function rt_atomic_load_i32(var target: LongInt): LongInt;
 procedure rt_atomic_store_i32(var target: LongInt; val: LongInt);
 function rt_atomic_add_i32(var target: LongInt; delta: LongInt): LongInt;
 function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
+function rt_atomic_load_i32_ord(var target: LongInt; order: LongInt): LongInt;
+procedure rt_atomic_store_i32_ord(var target: LongInt; val: LongInt; order: LongInt);
+function rt_atomic_add_i32_ord(var target: LongInt; delta: LongInt; order: LongInt): LongInt;
+function rt_atomic_cas_i32_ord(var target: LongInt; expected: LongInt; desired: LongInt; order: LongInt): Boolean;
+function rt_atomic_exchange_i32(var target: LongInt; val: LongInt): LongInt;
+procedure rt_atomic_fence(order: LongInt);
+function rt_thread_spawn(entry: Pointer): QWord;
+function rt_thread_join(handle: QWord): LongInt;
+function rt_mutex_new: QWord;
+procedure rt_mutex_lock(handle: QWord);
+function rt_mutex_try_lock(handle: QWord): Boolean;
+procedure rt_mutex_unlock(handle: QWord);
+procedure rt_mutex_free(handle: QWord);
+function rt_rwlock_new: QWord;
+procedure rt_rwlock_read_lock(handle: QWord);
+function rt_rwlock_try_read_lock(handle: QWord): Boolean;
+procedure rt_rwlock_write_lock(handle: QWord);
+function rt_rwlock_try_write_lock(handle: QWord): Boolean;
+procedure rt_rwlock_unlock(handle: QWord);
+procedure rt_rwlock_free(handle: QWord);
+function rt_condvar_new: QWord;
+procedure rt_condvar_wait(cond: QWord; mutex: QWord);
+procedure rt_condvar_signal(cond: QWord);
+procedure rt_condvar_broadcast(cond: QWord);
+procedure rt_condvar_free(cond: QWord);
+function rt_channel_new(capacity: LongInt): QWord;
+function rt_channel_send(handle: QWord; val: LongInt): Boolean;
+function rt_channel_try_send(handle: QWord; val: LongInt): Boolean;
+function rt_channel_recv(handle: QWord; var out_val: LongInt): Boolean;
+function rt_channel_try_recv(handle: QWord; var out_val: LongInt): Boolean;
+procedure rt_channel_close(handle: QWord);
+procedure rt_channel_free(handle: QWord);
 function rt_atomic_load_ptr_i32(p: Pointer): LongInt;
 function rt_atomic_add_ptr_i32(p: Pointer; delta: LongInt): LongInt;
 function rt_heap_alloc(bytes: PtrInt): Pointer;
@@ -116,10 +150,23 @@ procedure rt_sleep_ms(ms: LongWord);
 function rt_str_from_dyn_u8(const data: TDynArr_u8): AnsiString;
 function rt_fs_read_text(const path: AnsiString; var data: AnsiString): LongInt;
 function rt_fs_write_text(const path: AnsiString; const text: AnsiString): LongInt;
+function rt_fs_exists(const path: AnsiString): Boolean;
+function rt_fs_create_dir(const path: AnsiString): LongInt;
+function rt_fs_remove_file(const path: AnsiString): LongInt;
+function rt_fs_remove_dir(const path: AnsiString): LongInt;
+function rt_fs_rename(const old_path: AnsiString; const new_path: AnsiString): LongInt;
+function rt_fs_current_dir(var out_path: AnsiString): LongInt;
+function rt_fs_set_current_dir(const path: AnsiString): LongInt;
+function rt_env_param_count: LongInt;
+function rt_env_param_str(index: LongInt): AnsiString;
+function rt_env_get(const name: AnsiString; var value: AnsiString): LongInt;
+function rt_io_read_line(var line: AnsiString): LongInt;
+function rt_io_read_all(var data: AnsiString): LongInt;
+procedure rt_process_exit(code: LongInt);
 
 implementation
 
-uses SysUtils;
+uses cthreads;
 
 procedure rt_enter; inline;
 begin
@@ -167,6 +214,455 @@ end;
 function rt_atomic_cas_i32(var target: LongInt; expected: LongInt; desired: LongInt): Boolean;
 begin
   Result := System.InterlockedCompareExchange(target, desired, expected) = expected;
+end;
+
+
+function rt_atomic_load_i32_ord(var target: LongInt; order: LongInt): LongInt;
+begin
+  case order of
+    1: begin
+      System.ReadBarrier;
+      Result := target;
+    end;
+    2: Result := target;
+    3: begin
+      System.ReadBarrier;
+      Result := target;
+    end;
+    4: begin
+      System.ReadBarrier;
+      Result := System.InterlockedExchangeAdd(target, 0);
+    end;
+  else
+    Result := target;
+  end;
+end;
+
+procedure rt_atomic_store_i32_ord(var target: LongInt; val: LongInt; order: LongInt);
+var
+  dummy: LongInt;
+begin
+  case order of
+    1: target := val;
+    2: begin
+      System.WriteBarrier;
+      target := val;
+    end;
+    3: begin
+      System.WriteBarrier;
+      target := val;
+    end;
+    4: begin
+      System.WriteBarrier;
+      dummy := System.InterlockedExchange(target, val);
+      if dummy = 0 then ;
+    end;
+  else
+    target := val;
+  end;
+end;
+
+function rt_atomic_add_i32_ord(var target: LongInt; delta: LongInt; order: LongInt): LongInt;
+begin
+  if order = 4 then System.WriteBarrier;
+  Result := System.InterlockedExchangeAdd(target, delta);
+end;
+
+function rt_atomic_cas_i32_ord(var target: LongInt; expected: LongInt; desired: LongInt; order: LongInt): Boolean;
+begin
+  if order = 4 then System.WriteBarrier;
+  Result := System.InterlockedCompareExchange(target, desired, expected) = expected;
+end;
+
+function rt_atomic_exchange_i32(var target: LongInt; val: LongInt): LongInt;
+begin
+  Result := System.InterlockedExchange(target, val);
+end;
+
+var
+  rt_atomic_fence_sink: LongInt = 0;
+
+procedure rt_atomic_fence(order: LongInt);
+begin
+  case order of
+    1: System.ReadBarrier;
+    2: System.WriteBarrier;
+    3: begin
+      System.ReadBarrier;
+      System.WriteBarrier;
+    end;
+    4: begin
+      System.WriteBarrier;
+      System.InterlockedExchangeAdd(rt_atomic_fence_sink, 0);
+    end;
+  end;
+end;
+
+type
+  TS2pThreadEntry = function(): LongInt;
+  PS2pThreadRec = ^TS2pThreadRec;
+  TS2pThreadRec = record
+    ThreadId: TThreadID;
+    Entry: TS2pThreadEntry;
+    Code: LongInt;
+  end;
+
+function rt_thread_worker(p: Pointer): PtrInt;
+var
+  rec: PS2pThreadRec;
+  fn: TS2pThreadEntry;
+begin
+  rec := PS2pThreadRec(p);
+  fn := rec^.Entry;
+  rec^.Code := fn();
+  Result := 0;
+end;
+
+function rt_thread_spawn(entry: Pointer): QWord;
+var
+  rec: PS2pThreadRec;
+begin
+  if entry = nil then rt_trap;
+  New(rec);
+  rec^.Entry := TS2pThreadEntry(entry);
+  rec^.Code := 0;
+  rec^.ThreadId := BeginThread(@rt_thread_worker, Pointer(rec));
+  Result := QWord(PtrUInt(rec));
+end;
+
+function rt_thread_join(handle: QWord): LongInt;
+var
+  rec: PS2pThreadRec;
+begin
+  if handle = 0 then rt_trap;
+  rec := PS2pThreadRec(PtrUInt(handle));
+  WaitForThreadTerminate(rec^.ThreadId, 0);
+  Result := rec^.Code;
+  Dispose(rec);
+end;
+
+type
+  TRtSyncObj = record
+    W: array[0..7] of QWord;
+  end;
+  PRtSyncObj = ^TRtSyncObj;
+
+function rt_pthread_mutex_init(m: Pointer; attr: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_init';
+function rt_pthread_mutex_destroy(m: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_destroy';
+function rt_pthread_mutex_lock(m: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_lock';
+function rt_pthread_mutex_trylock(m: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_trylock';
+function rt_pthread_mutex_unlock(m: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_unlock';
+function rt_pthread_cond_init(c: Pointer; attr: Pointer): LongInt; cdecl; external 'c' name 'pthread_cond_init';
+function rt_pthread_cond_destroy(c: Pointer): LongInt; cdecl; external 'c' name 'pthread_cond_destroy';
+function rt_pthread_cond_wait(c: Pointer; m: Pointer): LongInt; cdecl; external 'c' name 'pthread_cond_wait';
+function rt_pthread_cond_signal(c: Pointer): LongInt; cdecl; external 'c' name 'pthread_cond_signal';
+function rt_pthread_cond_broadcast(c: Pointer): LongInt; cdecl; external 'c' name 'pthread_cond_broadcast';
+function rt_pthread_rwlock_init(l: Pointer; attr: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_init';
+function rt_pthread_rwlock_destroy(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_destroy';
+function rt_pthread_rwlock_rdlock(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_rdlock';
+function rt_pthread_rwlock_tryrdlock(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_tryrdlock';
+function rt_pthread_rwlock_wrlock(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_wrlock';
+function rt_pthread_rwlock_trywrlock(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_trywrlock';
+function rt_pthread_rwlock_unlock(l: Pointer): LongInt; cdecl; external 'c' name 'pthread_rwlock_unlock';
+
+function rt_sync_obj_new: PRtSyncObj;
+begin
+  New(Result);
+  FillChar(Result^, SizeOf(TRtSyncObj), 0);
+end;
+
+function rt_sync_from_handle(handle: QWord): PRtSyncObj; inline;
+begin
+  if handle = 0 then rt_trap;
+  Result := PRtSyncObj(PtrUInt(handle));
+end;
+
+function rt_mutex_new: QWord;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_obj_new();
+  if rt_pthread_mutex_init(p, nil) <> 0 then rt_trap;
+  Result := QWord(PtrUInt(p));
+end;
+
+procedure rt_mutex_lock(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  if rt_pthread_mutex_lock(p) <> 0 then rt_trap;
+end;
+
+function rt_mutex_try_lock(handle: QWord): Boolean;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  Result := rt_pthread_mutex_trylock(p) = 0;
+end;
+
+procedure rt_mutex_unlock(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  if rt_pthread_mutex_unlock(p) <> 0 then rt_trap;
+end;
+
+procedure rt_mutex_free(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  if handle = 0 then Exit;
+  p := PRtSyncObj(PtrUInt(handle));
+  if rt_pthread_mutex_destroy(p) <> 0 then rt_trap;
+  Dispose(p);
+end;
+
+function rt_rwlock_new: QWord;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_obj_new();
+  if rt_pthread_rwlock_init(p, nil) <> 0 then rt_trap;
+  Result := QWord(PtrUInt(p));
+end;
+
+procedure rt_rwlock_read_lock(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  if rt_pthread_rwlock_rdlock(p) <> 0 then rt_trap;
+end;
+
+function rt_rwlock_try_read_lock(handle: QWord): Boolean;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  Result := rt_pthread_rwlock_tryrdlock(p) = 0;
+end;
+
+procedure rt_rwlock_write_lock(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  if rt_pthread_rwlock_wrlock(p) <> 0 then rt_trap;
+end;
+
+function rt_rwlock_try_write_lock(handle: QWord): Boolean;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  Result := rt_pthread_rwlock_trywrlock(p) = 0;
+end;
+
+procedure rt_rwlock_unlock(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_from_handle(handle);
+  if rt_pthread_rwlock_unlock(p) <> 0 then rt_trap;
+end;
+
+procedure rt_rwlock_free(handle: QWord);
+var
+  p: PRtSyncObj;
+begin
+  if handle = 0 then Exit;
+  p := PRtSyncObj(PtrUInt(handle));
+  if rt_pthread_rwlock_destroy(p) <> 0 then rt_trap;
+  Dispose(p);
+end;
+
+function rt_condvar_new: QWord;
+var
+  p: PRtSyncObj;
+begin
+  p := rt_sync_obj_new();
+  if rt_pthread_cond_init(p, nil) <> 0 then rt_trap;
+  Result := QWord(PtrUInt(p));
+end;
+
+procedure rt_condvar_wait(cond: QWord; mutex: QWord);
+var
+  c: PRtSyncObj;
+  m: PRtSyncObj;
+begin
+  c := rt_sync_from_handle(cond);
+  m := rt_sync_from_handle(mutex);
+  if rt_pthread_cond_wait(c, m) <> 0 then rt_trap;
+end;
+
+procedure rt_condvar_signal(cond: QWord);
+var
+  c: PRtSyncObj;
+begin
+  c := rt_sync_from_handle(cond);
+  if rt_pthread_cond_signal(c) <> 0 then rt_trap;
+end;
+
+procedure rt_condvar_broadcast(cond: QWord);
+var
+  c: PRtSyncObj;
+begin
+  c := rt_sync_from_handle(cond);
+  if rt_pthread_cond_broadcast(c) <> 0 then rt_trap;
+end;
+
+procedure rt_condvar_free(cond: QWord);
+var
+  c: PRtSyncObj;
+begin
+  if cond = 0 then Exit;
+  c := PRtSyncObj(PtrUInt(cond));
+  if rt_pthread_cond_destroy(c) <> 0 then rt_trap;
+  Dispose(c);
+end;
+
+type
+  TS2pChannel = record
+    Lock: TRtSyncObj;
+    NotEmpty: TRtSyncObj;
+    NotFull: TRtSyncObj;
+    Buf: array of LongInt;
+    Cap: LongInt;
+    Head: LongInt;
+    Tail: LongInt;
+    Count: LongInt;
+    Closed: Boolean;
+  end;
+  PS2pChannel = ^TS2pChannel;
+
+function rt_channel_from_handle(handle: QWord): PS2pChannel; inline;
+begin
+  if handle = 0 then rt_trap;
+  Result := PS2pChannel(PtrUInt(handle));
+end;
+
+function rt_channel_new(capacity: LongInt): QWord;
+var
+  ch: PS2pChannel;
+begin
+  if capacity <= 0 then Exit(0);
+  New(ch);
+  FillChar(ch^, SizeOf(TS2pChannel), 0);
+  if rt_pthread_mutex_init(@ch^.Lock, nil) <> 0 then rt_trap;
+  if rt_pthread_cond_init(@ch^.NotEmpty, nil) <> 0 then rt_trap;
+  if rt_pthread_cond_init(@ch^.NotFull, nil) <> 0 then rt_trap;
+  ch^.Cap := capacity;
+  SetLength(ch^.Buf, capacity);
+  Result := QWord(PtrUInt(ch));
+end;
+
+function rt_channel_send(handle: QWord; val: LongInt): Boolean;
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit(False);
+  ch := PS2pChannel(PtrUInt(handle));
+  if rt_pthread_mutex_lock(@ch^.Lock) <> 0 then rt_trap;
+  while (ch^.Count = ch^.Cap) and not ch^.Closed do
+    if rt_pthread_cond_wait(@ch^.NotFull, @ch^.Lock) <> 0 then rt_trap;
+  if ch^.Closed then begin
+    rt_pthread_mutex_unlock(@ch^.Lock);
+    Exit(False);
+  end;
+  ch^.Buf[ch^.Tail] := val;
+  ch^.Tail := (ch^.Tail + 1) mod ch^.Cap;
+  Inc(ch^.Count);
+  rt_pthread_cond_signal(@ch^.NotEmpty);
+  rt_pthread_mutex_unlock(@ch^.Lock);
+  Result := True;
+end;
+
+function rt_channel_try_send(handle: QWord; val: LongInt): Boolean;
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit(False);
+  ch := PS2pChannel(PtrUInt(handle));
+  if rt_pthread_mutex_lock(@ch^.Lock) <> 0 then rt_trap;
+  if ch^.Closed or (ch^.Count = ch^.Cap) then begin
+    rt_pthread_mutex_unlock(@ch^.Lock);
+    Exit(False);
+  end;
+  ch^.Buf[ch^.Tail] := val;
+  ch^.Tail := (ch^.Tail + 1) mod ch^.Cap;
+  Inc(ch^.Count);
+  rt_pthread_cond_signal(@ch^.NotEmpty);
+  rt_pthread_mutex_unlock(@ch^.Lock);
+  Result := True;
+end;
+
+function rt_channel_recv(handle: QWord; var out_val: LongInt): Boolean;
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit(False);
+  ch := PS2pChannel(PtrUInt(handle));
+  if rt_pthread_mutex_lock(@ch^.Lock) <> 0 then rt_trap;
+  while (ch^.Count = 0) and not ch^.Closed do
+    if rt_pthread_cond_wait(@ch^.NotEmpty, @ch^.Lock) <> 0 then rt_trap;
+  if ch^.Count = 0 then begin
+    rt_pthread_mutex_unlock(@ch^.Lock);
+    Exit(False);
+  end;
+  out_val := ch^.Buf[ch^.Head];
+  ch^.Head := (ch^.Head + 1) mod ch^.Cap;
+  Dec(ch^.Count);
+  rt_pthread_cond_signal(@ch^.NotFull);
+  rt_pthread_mutex_unlock(@ch^.Lock);
+  Result := True;
+end;
+
+function rt_channel_try_recv(handle: QWord; var out_val: LongInt): Boolean;
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit(False);
+  ch := PS2pChannel(PtrUInt(handle));
+  if rt_pthread_mutex_lock(@ch^.Lock) <> 0 then rt_trap;
+  if ch^.Count = 0 then begin
+    rt_pthread_mutex_unlock(@ch^.Lock);
+    Exit(False);
+  end;
+  out_val := ch^.Buf[ch^.Head];
+  ch^.Head := (ch^.Head + 1) mod ch^.Cap;
+  Dec(ch^.Count);
+  rt_pthread_cond_signal(@ch^.NotFull);
+  rt_pthread_mutex_unlock(@ch^.Lock);
+  Result := True;
+end;
+
+procedure rt_channel_close(handle: QWord);
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit;
+  ch := PS2pChannel(PtrUInt(handle));
+  if rt_pthread_mutex_lock(@ch^.Lock) <> 0 then rt_trap;
+  ch^.Closed := True;
+  rt_pthread_cond_broadcast(@ch^.NotEmpty);
+  rt_pthread_cond_broadcast(@ch^.NotFull);
+  rt_pthread_mutex_unlock(@ch^.Lock);
+end;
+
+procedure rt_channel_free(handle: QWord);
+var
+  ch: PS2pChannel;
+begin
+  if handle = 0 then Exit;
+  ch := PS2pChannel(PtrUInt(handle));
+  rt_pthread_cond_destroy(@ch^.NotEmpty);
+  rt_pthread_cond_destroy(@ch^.NotFull);
+  rt_pthread_mutex_destroy(@ch^.Lock);
+  SetLength(ch^.Buf, 0);
+  Dispose(ch);
 end;
 
 function rt_atomic_load_ptr_i32(p: Pointer): LongInt;
@@ -325,19 +821,43 @@ begin
   Result := rt_heap_frees_total;
 end;
 
+type
+  TS2pTimespec = record
+    tv_sec: Int64;
+    tv_nsec: Int64;
+  end;
+  PS2pTimespec = ^TS2pTimespec;
+
+function c_clock_gettime(clk_id: LongInt; tp: PS2pTimespec): LongInt; cdecl; external 'c' name 'clock_gettime';
+function c_nanosleep(req: PS2pTimespec; rem: PS2pTimespec): LongInt; cdecl; external 'c' name 'nanosleep';
+
 function rt_monotonic_ms: QWord;
+var
+  ts: TS2pTimespec;
 begin
-  Result := QWord(SysUtils.GetTickCount64);
+  if c_clock_gettime(1, @ts) <> 0 then
+    Result := 0
+  else
+    Result := QWord(ts.tv_sec) * 1000 + QWord(ts.tv_nsec) div 1000000;
 end;
 
 function rt_monotonic_us: QWord;
+var
+  ts: TS2pTimespec;
 begin
-  Result := QWord(SysUtils.GetTickCount64) * 1000;
+  if c_clock_gettime(1, @ts) <> 0 then
+    Result := 0
+  else
+    Result := QWord(ts.tv_sec) * 1000000 + QWord(ts.tv_nsec) div 1000;
 end;
 
 procedure rt_sleep_ms(ms: LongWord);
+var
+  req: TS2pTimespec;
 begin
-  SysUtils.Sleep(ms);
+  req.tv_sec := Int64(ms) div 1000;
+  req.tv_nsec := (Int64(ms) mod 1000) * 1000000;
+  c_nanosleep(@req, nil);
 end;
 
 function rt_str_from_dyn_u8(const data: TDynArr_u8): AnsiString;
@@ -415,6 +935,165 @@ begin
   if IOResult <> 0 then
     Result := 1;
   {$I+}
+end;
+
+function c_access(path: PAnsiChar; mode: LongInt): LongInt; cdecl; external 'c' name 'access';
+function c_mkdir(path: PAnsiChar; mode: LongWord): LongInt; cdecl; external 'c' name 'mkdir';
+function c_unlink(path: PAnsiChar): LongInt; cdecl; external 'c' name 'unlink';
+function c_rmdir(path: PAnsiChar): LongInt; cdecl; external 'c' name 'rmdir';
+function c_rename(old_path: PAnsiChar; new_path: PAnsiChar): LongInt; cdecl; external 'c' name 'rename';
+function c_getcwd(buf: PAnsiChar; size: PtrUInt): PAnsiChar; cdecl; external 'c' name 'getcwd';
+function c_chdir(path: PAnsiChar): LongInt; cdecl; external 'c' name 'chdir';
+function c_getenv(name: PAnsiChar): PAnsiChar; cdecl; external 'c' name 'getenv';
+function c_getchar: LongInt; cdecl; external 'c' name 'getchar';
+
+function rt_fs_exists(const path: AnsiString): Boolean;
+begin
+  Result := c_access(PAnsiChar(path), 0) = 0;
+end;
+
+function rt_fs_create_dir(const path: AnsiString): LongInt;
+begin
+  if c_mkdir(PAnsiChar(path), 511) = 0 then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function rt_fs_remove_file(const path: AnsiString): LongInt;
+begin
+  if c_unlink(PAnsiChar(path)) = 0 then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function rt_fs_remove_dir(const path: AnsiString): LongInt;
+begin
+  if c_rmdir(PAnsiChar(path)) = 0 then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function rt_fs_rename(const old_path: AnsiString; const new_path: AnsiString): LongInt;
+begin
+  if c_rename(PAnsiChar(old_path), PAnsiChar(new_path)) = 0 then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function rt_fs_current_dir(var out_path: AnsiString): LongInt;
+var
+  buf: array[0..4095] of AnsiChar;
+  p: PAnsiChar;
+begin
+  out_path := '';
+  p := c_getcwd(@buf[0], SizeOf(buf));
+  if p = nil then begin
+    Result := 1;
+    Exit;
+  end;
+  out_path := AnsiString(p);
+  Result := 0;
+end;
+
+function rt_fs_set_current_dir(const path: AnsiString): LongInt;
+begin
+  if c_chdir(PAnsiChar(path)) = 0 then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function rt_env_param_count: LongInt;
+begin
+  Result := ParamCount + 1;
+end;
+
+function rt_env_param_str(index: LongInt): AnsiString;
+begin
+  if (index < 0) or (index > ParamCount) then
+    Result := ''
+  else
+    Result := ParamStr(index);
+end;
+
+function rt_env_get(const name: AnsiString; var value: AnsiString): LongInt;
+var
+  p: PAnsiChar;
+begin
+  value := '';
+  p := c_getenv(PAnsiChar(name));
+  if p = nil then begin
+    Result := 0;
+    Exit;
+  end;
+  value := AnsiString(p);
+  Result := 1;
+end;
+
+function rt_io_read_line(var line: AnsiString): LongInt;
+var
+  ch: LongInt;
+  len: PtrInt;
+  got: Boolean;
+begin
+  line := '';
+  len := 0;
+  got := False;
+  repeat
+    ch := c_getchar;
+    if ch < 0 then begin
+      if not got then begin
+        Result := 1;
+        Exit;
+      end;
+      break;
+    end;
+    got := True;
+    if ch = 10 then
+      break;
+    if ch <> 13 then begin
+      SetLength(line, len + 1);
+      line[len + 1] := AnsiChar(ch);
+      Inc(len);
+    end;
+  until False;
+  Result := 0;
+end;
+
+function rt_io_read_all(var data: AnsiString): LongInt;
+var
+  ch: LongInt;
+  len: PtrInt;
+  cap: PtrInt;
+begin
+  data := '';
+  len := 0;
+  cap := 0;
+  repeat
+    ch := c_getchar;
+    if ch >= 0 then begin
+      if len >= cap then begin
+        if cap = 0 then
+          cap := 4096
+        else
+          cap := cap * 2;
+        SetLength(data, cap);
+      end;
+      Inc(len);
+      data[len] := AnsiChar(ch);
+    end;
+  until ch < 0;
+  SetLength(data, len);
+  Result := 0;
+end;
+
+procedure rt_process_exit(code: LongInt);
+begin
+  Halt(code);
 end;
 
 procedure rt_arena_check_owner(var a: TS2pArena); inline;

@@ -16,7 +16,7 @@
 | `@pas_uses("UnitA", "linux:Linux", ...);` | 최상위 독립 선언 | 무조건 또는 `{$ifdef cond}Unit, {$endif}`를 Pascal `uses`에 주입 |
 | `@extern(name: "...", lib: "...", cc: cdecl)` | 본문 없는 `func ...;` (본문 있으면 `E0435`) | C ABI 외부 선언. **별도 `@effect(...)` 필수**(`E0433`) |
 | `@export(name: "...", cc: cdecl)` | 비제네릭 본문 있는 `func` (`E0434`/`E0435`) | C ABI 심볼 export. **별도 `@effect(...)` 필수**(`E0433`) |
-| `@effect(none \| alloc \| stringop \| exception \| io \| blocking \| syscall \| lock)` | `@extern`/`@export`/`@intrinsic` `func` | effect 계약 선언(모르는 이름은 `E0433`). `blocking`/`syscall`/`lock`도 `@realtime`에서 `E0301`로 차단됨. 거짓 주장은 **UB** |
+| `@effect(none \| alloc \| stringop \| exception \| io \| blocking \| syscall \| lock)` | `func`/메서드(`@extern`/`@export`/`@intrinsic` 포함) | 직접 effect 계약 선언(모르는 이름은 `E0433`). `blocking`/`syscall`/`lock`도 `@realtime`에서 `E0301`로 차단됨. 거짓 주장은 **UB** |
 | `@intrinsic("...")` | 본문 없는 `func ...;` | 표준/런타임 내장 함수 선언. `@effect(...)` 필수이며 알려진 내장 이름만 허용(`E0435`) |
 | `@cfg(os: "...")` / `@cfg(target_os: "...")`, `@cfg(arch: "...")` | 최상위 선언 | 컴파일 대상 플랫폼에 맞지 않는 선언을 타입체커 전에 제거. 지원 키/값이 아니면 `E0456` |
 | `@thread_local` | 최상위 `var` | `@realtime`에서 직접 읽고 쓸 수 있는 단일 스레드 소유 전역임을 표시 |
@@ -114,5 +114,5 @@ func rawAdd(a: f32, b: f32) -> f32 {
 ## 4. `@realtime` 안전성과 effect 경계
 
 - `@realtime`은 `Alloc`, `StringOp`, `Exception`, `Io`, `Blocking`, `Syscall`, `Lock` effect와 비-`@realtime` 호출/`dyn I`/`func` 포인터/`defer` 예외 경로를 `E0301`으로 차단한다.
-- `blocking`/`syscall`/`lock`은 `@effect`·`@pas_effect`·`@intrinsic` 계약에 명시할 수 있으며, 호출 그래프의 `@realtime` 경계까지 전파된다. 표준 `sleep_ms`는 `blocking`, 파일 I/O는 `io, exception, alloc, blocking, syscall`로 선언된다. 전역 변이는 여전히 effect 추적 대상이 아니며, `@realtime` 함수에서 전역에 대입하면 경고 `W0451`만 방출한다.
+- `blocking`/`syscall`/`lock`은 `@effect`·`@pas_effect`·`@intrinsic` 계약에 명시할 수 있으며, 호출 그래프의 `@realtime` 경계까지 전파된다. `@effect`는 자유 함수뿐 아니라 메서드/확장 메서드의 직접 effect에도 합집합된다. 표준 `sleep_ms`는 `blocking`, 파일 I/O는 `io, exception, alloc, blocking, syscall`로, `sync`의 블로킹/락 API는 `lock`/`blocking`/`syscall`로 선언된다. 전역 변이는 여전히 effect 추적 대상이 아니며, `@realtime` 함수에서 전역에 대입하면 경고 `W0451`만 방출한다.
 - 런타임 가드·트랩·동시성 보장과 미보장 목록은 [runtime-constraints.md](runtime-constraints.md)가 정본이다.

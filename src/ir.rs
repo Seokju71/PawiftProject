@@ -109,6 +109,7 @@ pub enum CallTarget {
     BuiltinEnableFtzDaz,
     BuiltinPrint {
         newline: bool,
+        stderr: bool,
     },
     StringBytes,
     StringCStr,

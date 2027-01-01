@@ -484,3 +484,302 @@ func main() -> i32 { return 0; }
     );
     assert!(ok.diags.is_empty(), "unexpected diagnostics: {:?}", ok.diags);
 }
+
+fn run_pawift_src(name: &str, src: &str) -> (Option<i32>, String) {
+    let dir = tmp_dir(name);
+    let file = dir.join("main.sw");
+    fs::write(&file, src).unwrap();
+    let out = Command::new(pawift_bin())
+        .args(["run", file.to_str().unwrap()])
+        .output()
+        .expect("failed to run pawift");
+    let _ = fs::remove_dir_all(&dir);
+    (
+        out.status.code(),
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+#[test]
+fn ordered_atomics_and_fence_e2e() {
+    let src = r#"
+module main;
+import sync;
+
+@realtime
+func run_atomics() -> i32 {
+  var x: i32 = 10;
+  if atomic_load_i32_ord(&x, AtomicOrdering.relaxed) != 10 { return 1; }
+  atomic_store_i32_ord(&x, 20, AtomicOrdering.release);
+  if atomic_load_i32_ord(&x, AtomicOrdering.acquire) != 20 { return 2; }
+  if atomic_add_i32_ord(&x, 5, AtomicOrdering.acq_rel) != 20 { return 3; }
+  if atomic_exchange_i32(&x, 99) != 25 { return 4; }
+  if !atomic_cas_i32_ord(&x, 99, 7, AtomicOrdering.seq_cst) { return 5; }
+  if atomic_cas_i32_ord(&x, 8, 1, AtomicOrdering.seq_cst) { return 6; }
+  atomic_fence(AtomicOrdering.acquire);
+  atomic_fence(AtomicOrdering.release);
+  atomic_fence(AtomicOrdering.acq_rel);
+  atomic_fence(AtomicOrdering.seq_cst);
+  if atomic_load_i32_ord(&x, AtomicOrdering.seq_cst) != 7 { return 7; }
+  return 0;
+}
+
+func main() -> i32 {
+  return run_atomics();
+}
+"#;
+    let (code, logs) = run_pawift_src("ordered_atomics_e2e", src);
+    assert_eq!(code, Some(0), "ordered atomics failed:\n{}", logs);
+}
+
+#[test]
+fn sync_blocking_effects_rejected_in_realtime_e0301() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tmp_dir("sync_effects");
+    let src = dir.join("app.sw");
+    fs::write(
+        &src,
+        r#"
+module app;
+import sync;
+
+@realtime
+func bad_lock(m: inout Mutex) {
+  m.lock();
+}
+
+@realtime
+func bad_wait(m: inout Mutex, c: inout Condvar) {
+  c.wait(&m);
+}
+
+@realtime
+func bad_spawn() -> ThreadHandle {
+  return thread_spawn(fn() -> i32 { return 0; });
+}
+
+@realtime
+func bad_channel(c: inout Channel, out: inout i32) -> bool {
+  let sent: bool = c.send(1);
+  return c.recv(&out) && sent;
+}
+
+func main() -> i32 { return 0; }
+"#,
+    )
+    .unwrap();
+    let out = compile_project(
+        &src,
+        &[manifest.join("lib/core"), manifest.join("lib/vendor")],
+        false,
+    );
+    let rt_diags: Vec<_> = out
+        .diags
+        .iter()
+        .filter(|(u, d)| u == "app" && d.code == "E0301")
+        .collect();
+    assert!(
+        rt_diags.len() >= 4,
+        "expected E0301 for mutex/condvar/thread/channel effects, got: {:?}",
+        out.diags
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutex_condvar_rwlock_multithread_e2e() {
+    let src = r#"
+module main;
+import sync;
+
+@shared
+var g_mu: Mutex;
+@shared
+var g_cv: Condvar;
+@shared
+var g_ready: i32 = 0;
+@shared
+var g_seen: i32 = 0;
+@shared
+var g_rw: RwLock;
+@shared
+var g_rw_count: i32 = 0;
+@shared
+var g_stress_count: i32 = 0;
+@shared
+var g_atomic_count: i32 = 0;
+
+func main() -> i32 {
+  var mu: Mutex = mutex_new();
+  var cv: Condvar = condvar_new();
+  var rw: RwLock = rwlock_new();
+  g_mu = mu;
+  g_cv = cv;
+  g_rw = rw;
+
+  g_mu.lock();
+  var waiter: ThreadHandle = thread_spawn(fn() -> i32 {
+    g_mu.lock();
+    while g_ready == 0 {
+      g_cv.wait(&g_mu);
+    }
+    g_seen = 42;
+    g_mu.unlock();
+    return 7;
+  });
+  g_ready = 1;
+  g_cv.signal();
+  g_mu.unlock();
+  let waiter_code: i32 = waiter.join();
+  if waiter_code != 7 || g_seen != 42 { return 1; }
+
+  var w1: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 2500 {
+      g_rw.write_lock();
+      g_rw_count = g_rw_count + 1;
+      g_rw.unlock();
+      i = i + 1;
+    }
+    return 0;
+  });
+  var w2: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 2500 {
+      g_rw.write_lock();
+      g_rw_count = g_rw_count + 1;
+      g_rw.unlock();
+      i = i + 1;
+    }
+    return 0;
+  });
+  let c1: i32 = w1.join();
+  let c2: i32 = w2.join();
+  g_rw.read_lock();
+  let rw_total: i32 = g_rw_count;
+  g_rw.unlock();
+  if c1 != 0 || c2 != 0 || rw_total != 5000 { return 2; }
+
+  var t1: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 5000 {
+      g_mu.lock();
+      g_stress_count = g_stress_count + 1;
+      g_mu.unlock();
+      let old: i32 = atomic_add_i32_ord(&g_atomic_count, 1, AtomicOrdering.relaxed);
+      i = i + 1;
+    }
+    return 0;
+  });
+  var t2: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 5000 {
+      g_mu.lock();
+      g_stress_count = g_stress_count + 1;
+      g_mu.unlock();
+      let old: i32 = atomic_add_i32_ord(&g_atomic_count, 1, AtomicOrdering.relaxed);
+      i = i + 1;
+    }
+    return 0;
+  });
+  var t3: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 5000 {
+      g_mu.lock();
+      g_stress_count = g_stress_count + 1;
+      g_mu.unlock();
+      let old: i32 = atomic_add_i32_ord(&g_atomic_count, 1, AtomicOrdering.relaxed);
+      i = i + 1;
+    }
+    return 0;
+  });
+  var t4: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 5000 {
+      g_mu.lock();
+      g_stress_count = g_stress_count + 1;
+      g_mu.unlock();
+      let old: i32 = atomic_add_i32_ord(&g_atomic_count, 1, AtomicOrdering.relaxed);
+      i = i + 1;
+    }
+    return 0;
+  });
+  let j1: i32 = t1.join();
+  let j2: i32 = t2.join();
+  let j3: i32 = t3.join();
+  let j4: i32 = t4.join();
+  let s: i32 = g_stress_count;
+  let a: i32 = g_atomic_count;
+  g_cv.free();
+  g_mu.free();
+  g_rw.free();
+  if j1 != 0 || j2 != 0 || j3 != 0 || j4 != 0 || s != 20000 || a != 20000 {
+    return 3;
+  }
+  return 0;
+}
+"#;
+    let (code, logs) = run_pawift_src("sync_mt_e2e", src);
+    assert_eq!(code, Some(0), "sync multithread failed:\n{}", logs);
+}
+
+#[test]
+fn channel_blocking_and_try_e2e() {
+    let src = r#"
+module main;
+import sync;
+
+@shared
+var g_ch: Channel;
+@shared
+var g_sum: i32 = 0;
+
+func main() -> i32 {
+  var ch: Channel = channel_new(2);
+  if ch.try_send(10) == false { return 1; }
+  if ch.try_send(20) == false { return 2; }
+  if ch.try_send(30) == true { return 3; }
+  var out: i32 = 0;
+  if !ch.try_recv(&out) || out != 10 { return 4; }
+  if ch.try_send(30) == false { return 5; }
+  if !ch.recv(&out) || out != 20 { return 6; }
+  if !ch.recv(&out) || out != 30 { return 7; }
+  if ch.try_recv(&out) { return 8; }
+  ch.close();
+  if ch.try_send(1) { return 9; }
+  if ch.send(1) { return 10; }
+  ch.free();
+
+  var ch2: Channel = channel_new(4);
+  g_ch = ch2;
+  var consumer: ThreadHandle = thread_spawn(fn() -> i32 {
+    var v: i32 = 0;
+    while g_ch.recv(&v) {
+      g_sum = g_sum + v;
+    }
+    return 0;
+  });
+  var producer: ThreadHandle = thread_spawn(fn() -> i32 {
+    var i: i32 = 0;
+    while i < 1000 {
+      if !g_ch.send(i) { return 1; }
+      i = i + 1;
+    }
+    return 0;
+  });
+  let pc: i32 = producer.join();
+  g_ch.close();
+  let cc: i32 = consumer.join();
+  let total: i32 = g_sum;
+  g_ch.free();
+  if pc != 0 || cc != 0 || total != 499500 { return 11; }
+  return 0;
+}
+"#;
+    let (code, logs) = run_pawift_src("channel_e2e", src);
+    assert_eq!(code, Some(0), "channel e2e failed:\n{}", logs);
+}

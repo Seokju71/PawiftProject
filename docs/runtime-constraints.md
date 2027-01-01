@@ -34,7 +34,7 @@
 
 ## 3. 런타임 가드와 수치/메모리 트랩
 
-- `RealtimeGuard`: 디버그(`S2P_RT_GUARD`) 빌드에서 `@realtime` 경로의 할당을 런타임에 이중 감시하고 `rt_alloc_count`를 유지한다. `@pas` 내부 범위는 [effects-ffi.md](effects-ffi.md) §3-6을 따른다.
+- `RealtimeGuard`: 디버그(`S2P_RT_GUARD`) 빌드에서 `@realtime` 경로의 할당을 런타임에 이중 감시하고 `rt_alloc_count`를 유지한다. `rt_depth`와 `rt_alloc_count`는 `threadvar`(스레드별)라 다른 스레드의 `@realtime` 진입이 메인 스레드의 메모리 관리자 훅/누수 판정에 섞이지 않는다. `@pas` 내부 범위는 [effects-ffi.md](effects-ffi.md) §3-6을 따른다.
 - `rt_trap()`: 즉시 `Halt(1)`으로 프로세스를 종료한다. `Arena` 오버플로/음수 크기, 디버그 `Span` 경계 초과, `opt!`의 `none`, `S2P_RT_GUARD` 수치 가드(0 나눗셈, 잘못된 시프트, float→int 범위)에서 호출된다.
 - 릴리스 빌드에서는 수치 UB(범위 밖 float→int, 0 나눗셈, 잘못된 시프트), `Span` 경계 검사가 생략된다. 정적 규칙은 [memory-model.md](memory-model.md), [types.md](types.md)를 따른다.
 - `enable_ftz_daz()`: 오디오 스레드 시작 시 호출해 x86_64 MXCSR의 FTZ/DAZ 비트를 켜서 IIR 필터의 denormal CPU 스파이크를 차단한다. 비-x86_64에서는 no-op이다. Apple Silicon용 FPCR 기반 구현은 남은 과제다.
@@ -51,7 +51,9 @@
 - **스레드 식별**: 빌트인 `thread_id() -> u64`(TLS-anchor 주소, 스레드마다 고유, 할당 없음)와 `rt_trap()`(즉시 `Halt(1)`).
 - **`Arena`**: 엄격히 **단일 스레드**다(`a.Offset`은 비원자적). `rt_arena_init`이 생성 스레드를 소유자로 기록하고, 다른 스레드에서 `alloc`/`reset`하면 가드 빌드에서 `rt_trap`한다. 다른 스레드에서 처음 쓰기 전에 그 스레드에서 `arena.claim()`으로 소유권을 명시 이전한다(예: 메인 스레드 초기화 → 오디오 스레드 진입점에서 `claim()`). 릴리스 빌드는 검사하지 않는다.
 - **`String`**: FPC `AnsiString`은 원자적 참조 카운트를 쓰지만 동기화 없는 동시 변이는 **UB**다.
-- **`import sync;`**: `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`는 `ReadBarrier`/`WriteBarrier` + `Interlocked*`(x86_64에서 full barrier)를 사용한다.
+- **메모리 모델**: 비원자적 메모리에 두 스레드가 동시에 접근하고 최소 하나가 쓰기이면 데이터 레이스로 **UB**다. 동기화가 필요하면 `sync`의 원자 연산 또는 `Mutex`/`RwLock`/`Condvar`/`Channel`을 사용한다. `AtomicOrdering.relaxed`는 단일 객체 원자성만 보장하고 다른 메모리 접근의 순서를 보장하지 않는다. `acquire`는 이후 읽기/쓰기를, `release`는 이전 읽기/쓰기를 가시화하며, `acq_rel`은 둘을 함께, `seq_cst`는 `Interlocked*`/전역 배리어로 단일 총순서를 제공한다. x86_64에서 `acquire`/`release`는 `ReadBarrier`/`WriteBarrier` + 평범한 로드/스토어로 방출된다.
+- **기본 동기화 API**: `Mutex`, `RwLock`, `Condvar`는 런타임의 pthread 객체를 감싼 `@opaque @send @sync` 핸들이고, `Channel`은 뮤텍스+조건변수 기반의 bounded i32 큐다. `ThreadHandle`은 `thread_spawn`으로 OS 스레드를 만들고 `join()`이 종료를 기다린 뒤 스레드 레코드를 해제한다. 모든 핸들은 `free()` 전까지 유효해야 하며, 사용 후 해제한 핸들을 다시 사용하는 것은 UB다. `Condvar.wait()`는 호출자가 해당 `Mutex`를 잠근 상태에서 호출해야 한다(내부적으로 pthread cond wait가 원자적으로 해제/재획득). `Channel`의 `send`/`recv`는 블로킹, `try_*`는 즉시 false, `close` 후 버퍼에 남은 값은 `recv`로 소진한 뒤 false를 반환한다.
+- **`import sync;` 원자 헬퍼**: 기존 `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`와 `atomic_exchange_i32`는 `ReadBarrier`/`WriteBarrier` + `Interlocked*`(x86_64에서 full barrier)를 사용한다.
   - `RingBufferF32`는 엄격히 **SPSC**(단일 생산자, 단일 소비자)다. 첫 `push()`가 생산자 스레드 ID를 CAS로 claim하고 첫 `pop_or()`가 소비자 ID를 claim하며, 다른 스레드 호출은 `rt_trap`한다(검사는 lib 코드에서 무조건 실행되지만 원자적 로드 몇 번만 든다). 같은 스레드의 push+pop은 허용. `reset()`은 두 claim과 `head`/`tail`을 지우며 버퍼 공개 전에만 호출한다.
   - `MpscRingBufferF32`는 엄격히 **MPSC**(다중 생산자, 단일 소비자)인 1024슬롯 bounded queue이며 Vyukov sequence-number 알고리즘을 사용한다. 생산자는 임의의 스레드에서 `push()` 가능하고, 첫 `pop_or()`가 단일 소비자 스레드 ID를 claim하며 다른 소비자 스레드 호출은 `rt_trap`한다. `available()`은 근사치다. `reset()`은 `seq`/`enq`/`deq`/`cons_owner`를 초기화하며 버퍼 공개 전에만 호출한다. 둘 다 `@send @sync` 마커 struct다. 다중 소비자(MPMC)나 생산자/소비자 외 직접 필드 조작은 지원하지 않는다.
 
@@ -61,5 +63,5 @@
 - **`String` 복사/참조 카운트 시점**: FPC `AnsiString` COW 의미론 외의 정확한 타이밍.
 - **OOM 또는 처리되지 않은 FPC 예외 복구**: Track B에서 프로세스 종료(해제 중 `defer`는 `try..finally`로 실행).
 - **`rt_trap` 복구**: `Arena` 오버플로, 디버그 `Span` OOB, `none!` 언랩은 즉시 복구 불가(`Halt(1)`).
-- **`Alloc | StringOp | Exception | Io` 밖의 effect**: 뮤텍스 락과 syscall은 `EffectSet`이 추적하지 않는다(`@realtime` `@pas` 블록의 공통 토큰은 `E0450`으로 정적 거부, 나머지는 `@pas_effect`로 선언). 전역 변이는 `@realtime`에서 `E0453`(소유권 주석)으로 검사되고, 일반 함수의 `@pas` 전역 쓰기는 `W0451` 경고다.
-- **신뢰 경계**: `@effect`/`@pas_effect` 거짓 선언, `@send`/`@sync` 마커의 거짓 선언, `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 수치 UB, MPMC(다중 소비자) 및 링버퍼 직접 필드 조작은 남은 UB다.
+- **`blocking`/`syscall`/`lock` effect**: `@effect`/`@intrinsic`/`@pas_effect`로 선언되고 호출 그래프의 `@realtime` 경계까지 전파된다. 다만 RealtimeGuard는 OS 락/syscall 자체를 런타임에서 감지하지 않으므로, 라이브러리/`@pas`가 effect를 거짓 선언하면 정적 검사를 우회한다. 전역 변이는 `@realtime`에서 `E0453`(소유권 주석)으로 검사되고, 일반 함수의 `@pas` 전역 쓰기는 `W0451` 경고다.
+- **신뢰 경계**: `@effect`/`@pas_effect` 거짓 선언, `@send`/`@sync` 마커의 거짓 선언, 비원자적 공유 메모리 동시 접근(데이터 레이스), `@pas` 내부 의미(휴리스틱 스캔을 우회하는 전역 쓰기 포함), 릴리스 수치 UB, MPMC(다중 소비자) 및 링버퍼 직접 필드 조작은 남은 UB다.

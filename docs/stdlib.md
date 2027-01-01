@@ -23,7 +23,8 @@
 | `thread_id()` | `() -> u64` | 예 | 호출 스레드를 식별하는 TLS-anchor 주소 |
 | `rt_trap()` | `() -> void` | 예 | 즉시 `Halt(1)`(가드 검사용) |
 | `arr.span()` / `da.span()` / `b"..."` | `-> Span<T>` / `Span<u8>` | 예 | 비소유 뷰 / 정적 ROM 바이트 |
-| `print(...)` / `println(...)` | `String`, `bool`, 수치 인자(`Io`) | **아니오** | `Write` / `WriteLn` 방출(`@realtime`에서 `E0301`) |
+| `print(...)` / `println(...)` | `String`, `bool`, 수치 인자(`Io`) | **아니오** | stdout `Write` / `WriteLn` 방출(`@realtime`에서 `E0301`) |
+| `eprint(...)` / `eprintln(...)` | `String`, `bool`, 수치 인자(`Io`) | **아니오** | stderr `StdErr`로 `Write` / `WriteLn` 방출(`@realtime`에서 `E0301`) |
 | `s.len` / `s.is_empty` / `s.bytes()` / `s.c_str()` | `String` 프로퍼티·브리지 | **아니오** | UTF-8 바이트 길이 / `Span<u8>` / `Ptr<u8>` |
 | `da.push(v)` / `.resize(n)` / `.clear()` / `.clone()` | `@cold` `[T]` 메서드(`Alloc`) | **아니오** | `@realtime`에서 `E0301` |
 
@@ -39,13 +40,16 @@
 
 표준 모듈은 `lib/core/`에, 서드파티 C 라이브러리 바인딩은 `lib/vendor/`에 둔다. 두 디렉터리는 모두 자동 import 검색 경로에 포함된다(검색 순서는 [cli-and-build.md](cli-and-build.md) 참조).
 
-- **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_f32`. 파싱 함수는 `Result<T, ParseError>`를 반환한다. 문자열 빌더 `StringBuilder`(`sb_new()`, `sb_from(s)`, `push_byte`, `push_bytes`, `push_str`, `push_i32`, `len`, `is_empty`, `clear`, `build() -> String`)를 포함하며, `[u8]` 백킹으로 `Alloc` effect를 가져 `@realtime`에서 호출하면 `E0301`이다.
+- **`import str;`** (`@cold`): `ParseError`, `trim`, `to_upper`, `to_lower`, `contains`, `starts_with`, `ends_with`, `replace`, `split(s, sep, &out)`, `parse_i32`, `parse_i64`, `parse_f32`, `from_i32`, `from_bool`, `join(const parts: [String], sep: String)`. 파싱 함수는 `Result<T, ParseError>`를 반환한다. 문자열 빌더 `StringBuilder`(`sb_new()`, `sb_from(s)`, `push_byte`, `push_bytes`, `push_str`, `push_i32`, `len`, `is_empty`, `clear`, `build() -> String`)를 포함하며, `[u8]` 백킹으로 `Alloc` effect를 가져 `@realtime`에서 호출하면 `E0301`이다.
 - **`import test;`** (`@cold`): fail-fast 테스트 단언 모듈. `assert_true`, `assert_false`, `assert_eq_bool`, `assert_eq_i32`, `assert_ne_i32`, `assert_eq_f32`, `assert_near_f32(actual, expected, eps)`, `assert_eq_str`, `fail(message)`. 실패 시 진단을 출력하고 `rt_trap()`(종료 코드 1)으로 즉시 중단한다. `pawift test` 또는 `pawift run`에서 종료 코드로 성공/실패를 판정한다. `@realtime`에서 호출하면 `E0301`이다.
 - **`import fixed_str;`** (`@realtime`): `FixedStr64`(64B 스택), `fixed_str64_empty()`, `.clear()`, `.push_byte(b)`, `.push_bytes(Span<u8>)`, `.equals(Span<u8>)`.
 - **`import math;`** (`@realtime`, 외부 의존성 0):
   - 상수: `PI_F32`, `TAU_F32`, `HALF_PI_F32`, `LN2_F32`, `LN10_F32`, `PI_F64`, `TAU_F64`
   - 함수: `abs_*`, `sqrt_*`, `floor_*`, `ceil_*`, `round_*`, `trunc_*`, `sin_*`, `cos_*`, `tan_f32`, `atan_f32`, `atan2_f32`, `exp_*`, `ln_*`, `log10_f32`, `pow_*`, `tanh_f32`, `lerp_*`, `smoothstep_f32`, `db_to_linear_f32`, `linear_to_db_f32`, `midi_to_hz_f32`, `fast_tanh_f32`, `fast_sin_f32`
-- **`import sync;`** (`@realtime`): `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`, SPSC `RingBufferF32`(`ring_f32_init`), MPSC `MpscRingBufferF32`(`mpsc_ring_f32_init`, `mpsc_ring_f32_push`, `mpsc_ring_f32_pop_or`, `mpsc_ring_f32_available` 및 동명 메서드). 두 버퍼 모두 `@send @sync` 마커 struct다. `MpscRingBufferF32`는 1024슬롯 bounded queue로 다중 생산자와 단일 소비자를 지원하며 첫 소비자 호출이 소비자 스레드를 claim한다.
+- **`import sync;`** (원자적 API는 `@realtime`, 블로킹 API는 `@cold`):
+  - 원자적 연산: `atomic_load_i32`, `atomic_store_i32`, `atomic_add_i32`, `atomic_cas_i32`(기존 seq_cst 래퍼), `AtomicOrdering`(`relaxed`/`acquire`/`release`/`acq_rel`/`seq_cst`), 순서 지정 변형 `atomic_load_i32_ord`, `atomic_store_i32_ord`, `atomic_add_i32_ord`, `atomic_cas_i32_ord`, `atomic_exchange_i32`, `atomic_fence`.
+  - 링버퍼: SPSC `RingBufferF32`(`ring_f32_init`), MPSC `MpscRingBufferF32`(`mpsc_ring_f32_init`, `mpsc_ring_f32_push`, `mpsc_ring_f32_pop_or`, `mpsc_ring_f32_available` 및 동명 메서드). 두 버퍼 모두 `@send @sync` 마커 struct다. `MpscRingBufferF32`는 1024슬롯 bounded queue로 다중 생산자와 단일 소비자를 지원하며 첫 소비자 호출이 소비자 스레드를 claim한다.
+  - 기본 동기화/스레드/채널(`@cold`, `@opaque @send @sync` 핸들): `Mutex`(`mutex_new`, `lock`/`try_lock`/`unlock`/`free`), `RwLock`(`rwlock_new`, `read_lock`/`try_read_lock`/`write_lock`/`try_write_lock`/`unlock`/`free`), `Condvar`(`condvar_new`, `wait(m: inout Mutex)`/`signal`/`broadcast`/`free`), `ThreadHandle`(`thread_spawn(entry: func() -> i32)`, `join() -> i32`), `Channel`(`channel_new(capacity)`, `send`/`try_send`/`recv(out: inout i32)`/`try_recv`/`close`/`free`). 블로킹/락 메서드는 `lock`/`blocking`/`syscall` effect를 가지므로 `@realtime`에서 호출하면 `E0301`이다. 런타임은 `cthreads`와 pthread를 사용한다.
 - **`import rand;`** (`@realtime`): xorshift64* `RngState` (`rng_seed`, `next_u64`, `next_f32`, `range_i32`).
 - **`import time;`**: `monotonic_ms()`, `monotonic_us()` (`@realtime`), `sleep_ms(ms)` (`@cold`, `blocking`) via `@pas_uses`.
 - **`import fixed_map;`**: 64슬롯 `FixedMapI32F32` (`fixed_map_init`, `@cold` `set`/`freeze`, `@realtime` O(1) `get_or`/`has`).
@@ -56,7 +60,10 @@
   - `frame_count(frames) -> Result<FrameCount, ParamError>`: `1..=1048576` 프레임. `FrameCount.frames()` (`@realtime @inline`)
   - `cutoff_hz(hz, sr: SampleRate) -> Result<CutoffHz, ParamError>`: `0 < hz < sr/2`(Nyquist 미만, NaN/무한대 거부). `CutoffHz.hz()`, `.sample_rate_hz()`, `.normalized()` (`@realtime @inline`)
   - `ParamError`는 `invalid_sample_rate`/`invalid_frame_count`/`invalid_cutoff` 열거형이다. `@opaque struct Handle;` 같은 본문 없는 핸들 선언도 지원된다. 검증은 cold 경계에서 한 번 수행하고, `@realtime` DSP에는 검증된 값만 전달한다.
-- **`import fs;`** (`@cold`, `@pas_uses("Classes")`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`. `IoError`는 `open_failed`/`read_failed`/`write_failed` 열거형이다. 내부 I/O 호출은 `io, exception, alloc, blocking, syscall` effect를 가진다.
+- **`import fs;`** (`@cold`): `read_text(path) -> Result<String, IoError>`, `write_text(path, text) -> Result<bool, IoError>`, `exists(path) -> bool`, `create_dir(path)`, `remove_file(path)`, `remove_dir(path)`, `rename(old_path, new_path)`, `current_dir() -> Result<String, IoError>`, `set_current_dir(path) -> Result<bool, IoError>`. 파일 변경 함수는 `Result<bool, IoError>`를 반환하고 `IoError`는 `open_failed`/`read_failed`/`write_failed`/`create_dir_failed`/`remove_failed`/`rename_failed`/`cwd_failed`/`chdir_failed` 열거형이다. 내부 I/O 호출은 `io, blocking, syscall` 계열 effect를 가진다.
+- **`import env;`** (`@cold`): 프로세스 인자와 환경 변수. `arg_count() -> i32`(프로그램 이름 포함), `arg(index) -> String`(범위 밖은 빈 문자열), `args() -> [String]`, `get(name) -> String?`(없으면 `none`), `get_or(name, fallback) -> String`.
+- **`import io;`** (`@cold`): 표준 입력. `ReadError`(`eof`/`read_failed`), `read_line() -> Result<String, ReadError>`(개행 제거, EOF에서 `eof`), `read_all() -> Result<String, ReadError>`(EOF까지 전체 읽기).
+- **`import process;`** (`@cold`): `exit(code: i32)`로 프로세스 종료 코드를 지정해 즉시 종료한다.
 - **`import heap;`** (`@cold`): 관리 힙 할당과 수동 참조 카운팅 포인터. 빌트인 `heap_alloc<T>() -> MutPtr<T>`(0으로 초기화된 원시 힙 메모리, `Alloc`)와 `heap_free<T>(p)`(`unsafe` 필수, `E0437`) 위에 제네릭 `Box<T>`(`box_new<T>(v)`, `get`, `set`, `is_null`, `free`), `Rc<T>`(`rc_new<T>(v)`, `get`, `strong_count`, `rc_retain`, `rc_release`), `Arc<T>`(`arc_new<T>(v)`, `get`, `strong_count`, `arc_retain`, `arc_release`, 원자적 카운트)를 제공한다. `Box`/`Rc`/`Arc`는 `@opaque`이라 외부에서 필드에 직접 접근할 수 없고, 해제된 포인터를 안전 메서드에 넘기면 디버그 가드 빌드에서 즉시 트랩된다. `heap_free<T>(p)`는 할당 해제 전에 `Finalize(p^)`로 `String` 등 관리형 필드의 참조를 정리한다(참조 카운트 해제는 여전히 명시적이며 자동 Drop은 없다). 디버그 가드 빌드는 이중 해제·해제 후 접근을 레지스트리와 `$DD` 포이즈닝으로 탐지한다. `heap_check_access<T>(p)`(`unsafe` 필수, `E0437`)로 수동 검사할 수 있고, `live_blocks()`/`live_bytes()`/`total_allocs()`/`total_frees()`(`i64`) 통계를 제공한다. `@realtime`에서 호출하면 `E0301`이다.
 
 ## 3. 벤더 바인딩 (`lib/vendor/`)

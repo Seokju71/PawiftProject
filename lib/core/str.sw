@@ -27,6 +27,11 @@ func intrinsic_str_val_i32(s: String, v: inout i32, code: inout i32);
 @cold
 func intrinsic_str_val_f32(s: String, v: inout f32, code: inout i32);
 
+@intrinsic("str_val_i64")
+@effect(none)
+@cold
+func intrinsic_str_val_i64(s: String, v: inout i64, code: inout i32);
+
 @intrinsic("str_from_u8_array")
 @effect(alloc)
 @cold
@@ -188,6 +193,18 @@ func parse_f32(s: String) -> Result<f32, ParseError> {
   return ok(v);
 }
 
+@pub
+@cold
+func parse_i64(s: String) -> Result<i64, ParseError> {
+  var v: i64 = 0;
+  var code: i32 = 0;
+  intrinsic_str_val_i64(s, &v, &code);
+  if code != 0 {
+    return err(ParseError.invalid);
+  }
+  return ok(v);
+}
+
 // Growable UTF-8 byte builder. Like [T] it carries the Alloc effect, so all
 // methods are @cold. Use build() once at the end to materialize a String.
 @pub
@@ -290,4 +307,34 @@ func sb_from(s: String) -> StringBuilder {
   var b: StringBuilder = sb_new();
   b.push_str(s);
   return b;
+}
+
+@pub
+@cold
+func from_i32(v: i32) -> String {
+  var b: StringBuilder = sb_new();
+  b.push_i32(v);
+  return b.build();
+}
+
+@pub
+@cold
+func from_bool(v: bool) -> String {
+  if v {
+    return "true";
+  }
+  return "false";
+}
+
+@pub
+@cold
+func join(const parts: [String], sep: String) -> String {
+  var b: StringBuilder = sb_new();
+  for i: i32 in 0..<parts.len {
+    if i > 0 {
+      b.push_str(sep);
+    }
+    b.push_str(parts[i]);
+  }
+  return b.build();
 }

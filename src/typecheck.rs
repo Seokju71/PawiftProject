@@ -1076,6 +1076,13 @@ impl<'a> TypeChecker<'a> {
 
                     // Validate @effect, @extern, @export attributes
                     let declared_eff = self.parse_effect_attr(&f.attrs);
+                    if let Some(eff) = declared_eff {
+                        let entry = self
+                            .fn_direct_effects
+                            .entry(key.clone())
+                            .or_insert(EffectSet::NONE);
+                        *entry = entry.union(eff);
+                    }
                     let has_extern = self.has_attr(&f.attrs, "extern");
                     let has_export = self.has_attr(&f.attrs, "export");
                     if has_extern || has_export {
@@ -1970,6 +1977,16 @@ impl<'a> TypeChecker<'a> {
                 self.error(
                     "E0450",
                     "@pas_effect declares realtime-forbidden effects on an @realtime function",
+                    span,
+                );
+            }
+            self.add_effect(declared);
+        }
+        if let Some(declared) = self.parse_effect_attr(attrs) {
+            if is_realtime && declared.has_rt_forbidden() {
+                self.error(
+                    "E0301",
+                    "@realtime function declares forbidden effect in @effect(...)",
                     span,
                 );
             }
@@ -3661,7 +3678,7 @@ impl<'a> TypeChecker<'a> {
                 match self.interner.resolve(*name) {
                     "some" | "ok" | "err" | "min" | "max" | "clamp" | "bitcast"
                     | "idiv" | "thread_id" | "null_ptr" | "span_from_raw" => false,
-                    "print" | "println" | "rt_trap" | "enable_ftz_daz" => true,
+                    "print" | "println" | "eprint" | "eprintln" | "rt_trap" | "enable_ftz_daz" => true,
                     _ => {
                         if self.structs.contains_key(name) {
                             false // struct constructor
@@ -6702,8 +6719,10 @@ impl<'a> TypeChecker<'a> {
                     self.set_call_target((span.lo, span.hi), CallTarget::BuiltinEnableFtzDaz);
                     return self.record_expr_ty(span, Type::Unit);
                 }
-                "print" | "println" => {
-                    let newline = self.interner.resolve(*name) == "println";
+                "print" | "println" | "eprint" | "eprintln" => {
+                    let resolved = self.interner.resolve(*name);
+                    let newline = resolved == "println" || resolved == "eprintln";
+                    let stderr = resolved == "eprint" || resolved == "eprintln";
                     self.add_effect(EffectSet::IO);
                     for arg in args {
                         let aty = self.infer_expr(&arg.value, scopes);
@@ -6715,14 +6734,14 @@ impl<'a> TypeChecker<'a> {
                         {
                             self.error(
                                 "E0403",
-                                "print/println supports String, bool, and numeric arguments",
+                                "print/println/eprint/eprintln supports String, bool, and numeric arguments",
                                 arg.span,
                             );
                         }
                     }
                     self.set_call_target(
                         (span.lo, span.hi),
-                        CallTarget::BuiltinPrint { newline },
+                        CallTarget::BuiltinPrint { newline, stderr },
                     );
                     return self.record_expr_ty(span, Type::Unit);
                 }

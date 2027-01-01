@@ -1374,12 +1374,12 @@ const TYPES: &[&str] = &[
 const BUILTINS: &[&str] = &[
     "some", "ok", "err", "min", "max", "clamp", "fma", "bitcast", "copy", "null_ptr",
     "span_from_raw", "enable_ftz_daz", "thread_id", "rt_trap", "idiv", "print", "println",
-    "heap_alloc", "heap_free", "heap_check_access",
+    "eprint", "eprintln", "heap_alloc", "heap_free", "heap_check_access",
 ];
 
 const MODULES: &[&str] = &[
-    "fs", "math", "params", "rand", "str", "sync", "test", "time", "vec", "map", "fixed_map",
-    "fixed_str", "heap",
+    "env", "fs", "io", "math", "params", "process", "rand", "str", "sync", "test", "time",
+    "vec", "map", "fixed_map", "fixed_str", "heap",
 ];
 
 fn builtin_hover(word: &str) -> Option<&'static str> {
@@ -1420,7 +1420,8 @@ fn builtin_hover(word: &str) -> Option<&'static str> {
         "if" | "else" | "while" | "for" | "return" => Some("Pawift control-flow keyword."),
         "some" | "none" | "ok" | "err" => Some("**Builtin constructor** for `T?` / `Result<T, E>`."),
         "idiv" => Some("**idiv(a, b)** — Integer division (`div`); `/` is float-only."),
-        "println" | "print" => Some("**print/println** — Track B console output (`Io`; forbidden in `@realtime`)."),
+        "println" | "print" => Some("**print/println** — Track B stdout output (`Io`; forbidden in `@realtime`)."),
+        "eprint" | "eprintln" => Some("**eprint/eprintln** — Track B stderr output (`Io`; forbidden in `@realtime`)."),
         "rt_trap" => Some("**rt_trap()** — Halt immediately with exit code 1 (used by guards/asserts)."),
         "thread_id" => Some("**thread_id()** — Current OS thread identifier (TLS anchor address)."),
         "bitcast" => Some("**bitcast<T>(x)** — Reinterpret equal-size scalar bits."),

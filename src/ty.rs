@@ -736,6 +736,7 @@ pub fn mangle_pascal_ident(name: &str) -> String {
         "else",
         "end",
         "except",
+        "exit",
         "exports",
         "file",
         "finalization",
